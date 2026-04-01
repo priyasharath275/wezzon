@@ -36,6 +36,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -66,6 +67,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -127,7 +129,9 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.Path as ComposePath
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import com.umn.wezzon.data.CarOverlayConfig
 import com.umn.wezzon.data.Data
@@ -138,6 +142,7 @@ import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlinx.coroutines.Job
@@ -695,6 +700,7 @@ fun HomeScreen(
                 ParkingHereModeOverlay(
                     areaId = hereMode.areaId,
                     areaName = area.name,
+                    levelId = hereMode.levelId,
                     mapImageName = area.resolveMapImageName(hereMode.levelId),
                     carConfig = carCfg,
                     chargerConfig = chargerCfg,
@@ -1121,10 +1127,292 @@ private fun openNavigationChooser(context: Context, address: String) {
     context.startActivity(chooser)
 }
 
+private const val SPOT_CONFIRMATION_DELAY_MS = 3_000L
+private const val SPOT_CONFIRMATION_REMINDER_DELAY_MS = 10_000L
+
+private data class ParkingSpotSelection(
+    val id: Int,
+    val label: String,
+    val points: List<Offset>
+)
+
+private data class CarOverlayPlacement(
+    val centerPx: Offset,
+    val sizePx: Float,
+    val rotationDeg: Float,
+    val mirrored: Boolean
+)
+
+@Composable
+private fun rememberParkingLot3Level2Spots(enabled: Boolean): List<ParkingSpotSelection> {
+    val context = LocalContext.current
+
+    return remember(enabled, context) {
+        if (!enabled) {
+            emptyList()
+        } else {
+            runCatching {
+                context.resources.openRawResource(R.raw.parking3map_level_2_spots)
+                    .bufferedReader()
+                    .use(::parseParkingSpotSelections)
+            }.getOrDefault(emptyList())
+        }
+    }
+}
+
+private fun parseParkingSpotSelections(reader: java.io.Reader): List<ParkingSpotSelection> {
+    val locationRegex = Regex("""Location\s+(\d+):""")
+    val pointRegex = Regex("""Point\s+\d+\s*:\s*\((\d+),\s*(\d+)\)""")
+
+    val spots = mutableListOf<ParkingSpotSelection>()
+    var currentLocationId: Int? = null
+    var currentPoints = mutableListOf<Offset>()
+
+    reader.forEachLine { rawLine ->
+        val line = rawLine.trim()
+
+        locationRegex.matchEntire(line)?.let { match ->
+            if (currentLocationId != null && currentPoints.size == 4) {
+                spots += ParkingSpotSelection(
+                    id = currentLocationId!!,
+                    label = "Location $currentLocationId",
+                    points = currentPoints.toList()
+                )
+            }
+
+            currentLocationId = match.groupValues[1].toInt()
+            currentPoints = mutableListOf()
+            return@forEachLine
+        }
+
+        pointRegex.matchEntire(line)?.let { match ->
+            currentPoints += Offset(
+                x = match.groupValues[1].toFloat(),
+                y = match.groupValues[2].toFloat()
+            )
+        }
+    }
+
+    if (currentLocationId != null && currentPoints.size == 4) {
+        spots += ParkingSpotSelection(
+            id = currentLocationId!!,
+            label = "Location $currentLocationId",
+            points = currentPoints.toList()
+        )
+    }
+
+    return spots
+}
+
+private fun ParkingSpotSelection.scaleToBox(
+    imageWidthPx: Float,
+    imageHeightPx: Float,
+    boxWidthPx: Float,
+    boxHeightPx: Float
+): ParkingSpotSelection {
+    val widthScale = boxWidthPx / imageWidthPx.coerceAtLeast(1f)
+    val heightScale = boxHeightPx / imageHeightPx.coerceAtLeast(1f)
+
+    return copy(
+        points = points.map { point ->
+            Offset(
+                x = point.x * widthScale,
+                y = point.y * heightScale
+            )
+        }
+    )
+}
+
+private fun buildSpotCarPlacement(spot: ParkingSpotSelection): CarOverlayPlacement {
+    val centroid = Offset(
+        x = spot.points.sumOf { it.x.toDouble() }.toFloat() / spot.points.size.coerceAtLeast(1),
+        y = spot.points.sumOf { it.y.toDouble() }.toFloat() / spot.points.size.coerceAtLeast(1)
+    )
+
+    val forwardEdge = if (spot.points.size >= 2) {
+        distance(spot.points[0], spot.points[1])
+    } else {
+        0f
+    }
+    val backwardEdge = if (spot.points.size >= 4) {
+        distance(spot.points[2], spot.points[3])
+    } else {
+        0f
+    }
+    val leftEdge = if (spot.points.size >= 4) {
+        distance(spot.points[3], spot.points[0])
+    } else {
+        0f
+    }
+    val rightEdge = if (spot.points.size >= 3) {
+        distance(spot.points[1], spot.points[2])
+    } else {
+        0f
+    }
+
+    val majorAxis = max((forwardEdge + backwardEdge) / 2f, (leftEdge + rightEdge) / 2f)
+    val minorAxis = min((forwardEdge + backwardEdge) / 2f, (leftEdge + rightEdge) / 2f)
+    val sizePx = min(majorAxis * 0.52f, minorAxis * 1.05f).coerceAtLeast(44f)
+
+    val rotationDeg = if (spot.points.size >= 2) {
+        Math.toDegrees(
+            atan2(
+                (spot.points[1].y - spot.points[0].y).toDouble(),
+                (spot.points[1].x - spot.points[0].x).toDouble()
+            )
+        ).toFloat()
+    } else {
+        0f
+    }
+
+    return CarOverlayPlacement(
+        centerPx = centroid,
+        sizePx = sizePx,
+        rotationDeg = rotationDeg,
+        mirrored = true
+    )
+}
+
+private fun isPointInsidePolygon(point: Offset, polygon: List<Offset>): Boolean {
+    if (polygon.size < 3) return false
+
+    var inside = false
+    var previousIndex = polygon.lastIndex
+
+    for (currentIndex in polygon.indices) {
+        val current = polygon[currentIndex]
+        val previous = polygon[previousIndex]
+
+        val intersects = ((current.y > point.y) != (previous.y > point.y)) &&
+            (point.x < (previous.x - current.x) * (point.y - current.y) /
+            ((previous.y - current.y).takeIf { kotlin.math.abs(it) > 0.0001f } ?: 0.0001f) + current.x)
+
+        if (intersects) inside = !inside
+        previousIndex = currentIndex
+    }
+
+    return inside
+}
+
+private fun DrawScope.drawParkingSpotOutline(spot: ParkingSpotSelection, isSelected: Boolean) {
+    if (spot.points.size < 3) return
+
+    val polygonPath = ComposePath().apply {
+        moveTo(spot.points.first().x, spot.points.first().y)
+        for (index in 1 until spot.points.size) {
+            lineTo(spot.points[index].x, spot.points[index].y)
+        }
+        close()
+    }
+
+    if (isSelected) {
+        drawPath(
+            path = polygonPath,
+            color = Color.Red.copy(alpha = 0.18f)
+        )
+    }
+
+    drawPath(
+        path = polygonPath,
+        color = Color.Red,
+        style = Stroke(
+            width = if (isSelected) 6f else 4f
+        )
+    )
+}
+
+@Composable
+private fun SpotSelectionStatusBar(
+    areaName: String,
+    selectedSpotLabel: String?,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val message = selectedSpotLabel?.let { "Selected $it. Keep it if this is where your car is parked." }
+        ?: "Select the parking spot where your car is parked in $areaName."
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = Color.Black.copy(alpha = 0.58f),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = message,
+                color = Color.White,
+                fontSize = 12.sp,
+                modifier = Modifier.weight(1f)
+            )
+
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.size(28.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "Close",
+                    tint = Color.White
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpotConfirmationCard(
+    spotLabel: String,
+    onConfirm: () -> Unit,
+    onPickAnother: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(16.dp),
+        tonalElevation = 10.dp,
+        shadowElevation = 12.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            Text(
+                text = "Is $spotLabel your parking spot?",
+                style = MaterialTheme.typography.titleSmall
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Confirm to start the robot/charger flow from this exact spot.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(onClick = onPickAnother) {
+                    Text("Pick another")
+                }
+                Button(onClick = onConfirm) {
+                    Text("Yes, confirm")
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun ParkingHereModeOverlay(
     areaId: String,
     areaName: String,
+    levelId: String?,
     mapImageName: String?,
     carConfig: CarOverlayConfig,
     chargerConfig: ChargerOverlayConfig,
@@ -1141,8 +1429,15 @@ private fun ParkingHereModeOverlay(
         if (b == null || b.height == 0) 1f else b.width.toFloat() / b.height.toFloat()
     }
 
-    // ✅ only enable for lot 2 for now
-    val enableAnimation = remember(areaId) { areaId == "parking_lot_2" }
+    val isSpotSelectionMode = remember(areaId, levelId) {
+        areaId == "parking_lot_3" && levelId == "level_2"
+    }
+    val parkingSpots = rememberParkingLot3Level2Spots(enabled = isSpotSelectionMode)
+    val requiresSpotSelection = isSpotSelectionMode && parkingSpots.isNotEmpty()
+
+    val enableAnimation = remember(areaId) {
+        areaId == "parking_lot_2" || areaId == "parking_lot_3"
+    }
 
     // ✅ snapshot initial charger config so it doesn't change mid-animation
     val startChargerCfg = remember(areaId) { chargerConfig.copy() }
@@ -1159,8 +1454,39 @@ private fun ParkingHereModeOverlay(
     var timelineJob by remember(areaId) { mutableStateOf<Job?>(null) }
     var chargingJob by remember(areaId) { mutableStateOf<Job?>(null) }
     var returnJob by remember(areaId) { mutableStateOf<Job?>(null) }
+    var spotConfirmationJob by remember(areaId, levelId) { mutableStateOf<Job?>(null) }
+
+    var selectedSpotId by remember(areaId, levelId) { mutableStateOf<Int?>(null) }
+    var confirmedSpotId by remember(areaId, levelId) { mutableStateOf<Int?>(null) }
+    var showSpotConfirmation by remember(areaId, levelId) { mutableStateOf(false) }
+    var workflowStarted by remember(areaId, levelId, requiresSpotSelection) {
+        mutableStateOf(!requiresSpotSelection)
+    }
 
     var returnReason by remember(areaId) { mutableStateOf<ReturnReason?>(null) }
+
+    fun scheduleSpotConfirmation(spotId: Int, delayMs: Long) {
+        spotConfirmationJob?.cancel()
+
+        if (!requiresSpotSelection || workflowStarted) return
+
+        spotConfirmationJob = scope.launch {
+            delay(delayMs)
+
+            if (!workflowStarted && selectedSpotId == spotId && confirmedSpotId != spotId) {
+                showSpotConfirmation = true
+            }
+        }
+    }
+
+    DisposableEffect(areaId, levelId) {
+        onDispose {
+            spotConfirmationJob?.cancel()
+            timelineJob?.cancel()
+            chargingJob?.cancel()
+            returnJob?.cancel()
+        }
+    }
 
 // Charging simulation (more realistic)
     val startPct = 23
@@ -1271,22 +1597,59 @@ private fun ParkingHereModeOverlay(
                 val boxWPx = with(localDensity) { boxW.toPx() }.coerceAtLeast(1f)
                 val boxHPx = with(localDensity) { boxH.toPx() }.coerceAtLeast(1f)
 
+                val displaySpots = remember(parkingSpots, expandedBitmap, boxWPx, boxHPx) {
+                    val imageWidthPx = expandedBitmap.width.toFloat().coerceAtLeast(1f)
+                    val imageHeightPx = expandedBitmap.height.toFloat().coerceAtLeast(1f)
+
+                    parkingSpots.map { spot ->
+                        spot.scaleToBox(
+                            imageWidthPx = imageWidthPx,
+                            imageHeightPx = imageHeightPx,
+                            boxWidthPx = boxWPx,
+                            boxHeightPx = boxHPx
+                        )
+                    }
+                }
+
+                val activeSpotId = confirmedSpotId ?: selectedSpotId
+                val activeSpot = displaySpots.firstOrNull { it.id == activeSpotId }
+
                 // --- Sizes (dp + px) ---
                 val baseCarSize = 48.dp
-                val carSize = (baseCarSize.value * carConfig.scale.coerceIn(0.2f, 3f)).dp
-                val carSizePx = with(localDensity) { carSize.toPx() }
+                val defaultCarSize = (baseCarSize.value * carConfig.scale.coerceIn(0.2f, 3f)).dp
+                val defaultCarSizePx = with(localDensity) { defaultCarSize.toPx() }
 
                 val baseChargerSize = 48.dp
                 val chargerSize = (baseChargerSize.value * startChargerCfg.scale.coerceIn(0.2f, 3f)).dp
                 val chargerSizePx = with(localDensity) { chargerSize.toPx() }
 
-                // --- Centers (px) ---
-                val carCenterPx = Offset(
-                    x = boxWPx * carConfig.xRatio,
-                    y = boxHPx * carConfig.yRatio
+                val defaultCarPlacement = CarOverlayPlacement(
+                    centerPx = Offset(
+                        x = boxWPx * carConfig.xRatio,
+                        y = boxHPx * carConfig.yRatio
+                    ),
+                    sizePx = defaultCarSizePx,
+                    rotationDeg = carConfig.rotationDeg,
+                    mirrored = false
                 )
+                val selectedCarPlacement = remember(activeSpot) {
+                    activeSpot?.let(::buildSpotCarPlacement)
+                }
+                val effectiveCarPlacement = if (requiresSpotSelection) {
+                    selectedCarPlacement
+                } else {
+                    defaultCarPlacement
+                }
 
-                val chargerStartCenterPx = Offset(
+                // --- Centers (px) ---
+                val carCenterPx = effectiveCarPlacement?.centerPx ?: defaultCarPlacement.centerPx
+                val carSizePx = effectiveCarPlacement?.sizePx ?: defaultCarSizePx
+                val carSize = with(localDensity) { carSizePx.toDp() }
+                val carRotationDeg = effectiveCarPlacement?.rotationDeg ?: carConfig.rotationDeg
+                val mirrorCarIcon = effectiveCarPlacement?.mirrored == true
+                val showCarIcon = !requiresSpotSelection || activeSpot != null
+
+                val chargerOriginPx = Offset(
                     x = boxWPx * startChargerCfg.xRatio,
                     y = boxHPx * startChargerCfg.yRatio
                 )
@@ -1303,9 +1666,9 @@ private fun ParkingHereModeOverlay(
                 }
 
                 // ✅ Build the required path: RIGHT -> DOWN -> LEFT
-                val pathPoints = remember(chargerStartCenterPx, chargerEndCenterPx, boxWPx) {
+                val pathPoints = remember(chargerOriginPx, chargerEndCenterPx, boxWPx) {
                     buildRightDownLeftPath(
-                        start = chargerStartCenterPx,
+                        start = chargerOriginPx,
                         end = chargerEndCenterPx,
                         boxW = boxWPx
                     )
@@ -1391,8 +1754,18 @@ private fun ParkingHereModeOverlay(
 
 
                 // ✅ Start timeline once layout known
-                LaunchedEffect(areaId, enableAnimation, boxWPx, boxHPx) {
-                    if (!enableAnimation) return@LaunchedEffect
+                LaunchedEffect(
+                    areaId,
+                    levelId,
+                    enableAnimation,
+                    workflowStarted,
+                    requiresSpotSelection,
+                    activeSpotId,
+                    boxWPx,
+                    boxHPx
+                ) {
+                    if (!enableAnimation || !workflowStarted) return@LaunchedEffect
+                    if (requiresSpotSelection && activeSpot == null) return@LaunchedEffect
 
                     // Clean previous runs
                     timelineJob?.cancel()
@@ -1408,15 +1781,6 @@ private fun ParkingHereModeOverlay(
 
                     moveProgress.snapTo(0f)
                     hereStep = HereStep.FindingCharger
-
-                    fun requestCancel() {
-                        // cancel anytime: if already returning/completed, just close
-                        if (hereStep == HereStep.Returning || hereStep == HereStep.Completed || hereStep == HereStep.Cancelled) {
-                            onClose()
-                            return
-                        }
-                        startReturnWithCorners(ReturnReason.UserCancelled)
-                    }
 
                     // Main timeline
                     timelineJob = scope.launch {
@@ -1505,8 +1869,53 @@ private fun ParkingHereModeOverlay(
                     modifier = Modifier.fillMaxSize()
                 )
 
+                if (requiresSpotSelection) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(displaySpots, workflowStarted) {
+                                if (workflowStarted) return@pointerInput
+
+                                detectTapGestures { tapOffset ->
+                                    val tappedSpot = displaySpots.lastOrNull { spot ->
+                                        isPointInsidePolygon(tapOffset, spot.points)
+                                    } ?: return@detectTapGestures
+
+                                    if (selectedSpotId == tappedSpot.id) return@detectTapGestures
+
+                                    selectedSpotId = tappedSpot.id
+                                    confirmedSpotId = null
+                                    showSpotConfirmation = false
+                                    scheduleSpotConfirmation(
+                                        spotId = tappedSpot.id,
+                                        delayMs = SPOT_CONFIRMATION_DELAY_MS
+                                    )
+                                }
+                            }
+                    ) {
+                        displaySpots.forEach { spot ->
+                            drawParkingSpotOutline(
+                                spot = spot,
+                                isSelected = activeSpotId == spot.id
+                            )
+                        }
+                    }
+                }
+
+                if (requiresSpotSelection && !workflowStarted) {
+                    SpotSelectionStatusBar(
+                        areaName = areaName,
+                        selectedSpotLabel = activeSpot?.label,
+                        onClose = onClose,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 10.dp)
+                            .padding(horizontal = 10.dp)
+                    )
+                }
+
                 // ✅ Thin status bar at top of the map
-                if (enableAnimation) {
+                if (enableAnimation && workflowStarted) {
                     val uiProgress = remember(hereStep, moveProgress.value) {
                         when (hereStep) {
                             HereStep.FindingCharger -> 0.10f
@@ -1554,7 +1963,7 @@ private fun ParkingHereModeOverlay(
 
 
                 // ✅ Path overlay: draw ONLY the remaining path from CURRENT charger position
-                if (enableAnimation && showPath) {
+                if (enableAnimation && workflowStarted && showPath) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         val remaining = remainingPolylinePoints(activePoints, activeDist)
 
@@ -1570,15 +1979,21 @@ private fun ParkingHereModeOverlay(
                     }
                 }
 
-                // Car icon (fixed)
-                Image(
-                    painter = painterResource(id = R.drawable.car_icon),
-                    contentDescription = "Car icon",
-                    modifier = Modifier
-                        .offset(x = carX, y = carY)
-                        .size(carSize)
-                        .graphicsLayer(rotationZ = carConfig.rotationDeg)
-                )
+                if (showCarIcon) {
+                    Image(
+                        painter = painterResource(id = R.drawable.car_icon),
+                        contentDescription = "Car icon",
+                        modifier = Modifier
+                            .offset(x = carX, y = carY)
+                            .size(carSize)
+                            .graphicsLayer {
+                                rotationZ = carRotationDeg
+                                if (mirrorCarIcon) {
+                                    scaleX = -1f
+                                }
+                            }
+                    )
+                }
 
                 // Charger icon (moves + rotates)
                 Image(
@@ -1588,9 +2003,44 @@ private fun ParkingHereModeOverlay(
                         .offset(x = chargerX, y = chargerY)
                         .size(chargerSize)
                         .graphicsLayer(
-                            rotationZ = if (enableAnimation && showPath) headingDeg else startChargerCfg.rotationDeg
+                            rotationZ = if (enableAnimation && workflowStarted && showPath) {
+                                headingDeg
+                            } else {
+                                startChargerCfg.rotationDeg
+                            }
                         )
                 )
+
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = requiresSpotSelection &&
+                        !workflowStarted &&
+                        showSpotConfirmation &&
+                        activeSpot != null,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 16.dp, vertical = 20.dp)
+                ) {
+                    activeSpot?.let { spot ->
+                        SpotConfirmationCard(
+                            spotLabel = spot.label,
+                            onConfirm = {
+                                confirmedSpotId = spot.id
+                                showSpotConfirmation = false
+                                spotConfirmationJob?.cancel()
+                                workflowStarted = true
+                            },
+                            onPickAnother = {
+                                showSpotConfirmation = false
+                                selectedSpotId?.let { chosenSpotId ->
+                                    scheduleSpotConfirmation(
+                                        spotId = chosenSpotId,
+                                        delayMs = SPOT_CONFIRMATION_REMINDER_DELAY_MS
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }
             }
 
             Spacer(Modifier.height(12.dp))
@@ -2045,5 +2495,3 @@ private suspend fun animateProgressAlongPolylineCorners(
 
     anim.snapTo(target)
 }
-
-
