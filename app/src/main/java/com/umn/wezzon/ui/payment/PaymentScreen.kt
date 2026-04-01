@@ -51,7 +51,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -159,7 +163,7 @@ fun PaymentScreen(
 
             // ✅ Card number field with brand ICON (not text)
             OutlinedTextField(
-                value = formatCardNumber(numberDigits),
+                value = numberDigits,
                 onValueChange = { input ->
                     numberDigits = input.filter(Char::isDigit).take(19)
                 },
@@ -167,6 +171,7 @@ fun PaymentScreen(
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
+                visualTransformation = CardNumberVisualTransformation,
                 trailingIcon = { CardBrandIcon(brand = detectedBrand) }
             )
 
@@ -355,13 +360,42 @@ private fun CardBrandIcon(brand: CardBrand) {
     }
 }
 
-private fun formatCardNumber(digits: String): String {
-    val sb = StringBuilder()
-    digits.forEachIndexed { index, c ->
-        if (index > 0 && index % 4 == 0) sb.append(' ')
-        sb.append(c)
+private object CardNumberVisualTransformation : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val digits = text.text.take(19)
+        if (digits.isEmpty()) {
+            return TransformedText(AnnotatedString(""), OffsetMapping.Identity)
+        }
+
+        val formatted = buildString {
+            digits.forEachIndexed { index, digit ->
+                if (index > 0 && index % 4 == 0) append(' ')
+                append(digit)
+            }
+        }
+
+        val offsetMapping = object : OffsetMapping {
+            override fun originalToTransformed(offset: Int): Int {
+                val safeOffset = offset.coerceIn(0, digits.length)
+                return safeOffset + insertedSpacesBefore(safeOffset)
+            }
+
+            override fun transformedToOriginal(offset: Int): Int {
+                val safeOffset = offset.coerceIn(0, formatted.length)
+                return formatted
+                    .take(safeOffset)
+                    .count(Char::isDigit)
+                    .coerceAtMost(digits.length)
+            }
+        }
+
+        return TransformedText(AnnotatedString(formatted), offsetMapping)
     }
-    return sb.toString()
+}
+
+private fun insertedSpacesBefore(offset: Int): Int {
+    if (offset <= 0) return 0
+    return (offset - 1) / 4
 }
 
 private fun formatZip(digits: String): String {
