@@ -27,12 +27,38 @@ data class BoundaryAreaUi(
     val polygonPoints: List<LatLng>,
     val markerPosition: LatLng,
     val availableChargers: Int,
-    val mapImageName: String?,
+    val defaultMapImageName: String?,
+    val levels: List<ParkingLevelUi> = emptyList(),
     val address: String
+) {
+    val requiresLevelSelection: Boolean
+        get() = levels.isNotEmpty()
+
+    fun level(levelId: String?): ParkingLevelUi? =
+        levelId?.let { wantedLevelId ->
+            levels.firstOrNull { it.id == wantedLevelId }
+        }
+
+    fun resolveMapImageName(levelId: String?): String? =
+        level(levelId)?.mapImageName ?: defaultMapImageName
+}
+
+data class ParkingLevelUi(
+    val id: String,
+    val label: String,
+    val mapImageName: String,
+    val carOverlayConfig: CarOverlayConfig? = null,
+    val chargerOverlayConfig: ChargerOverlayConfig? = null
 )
 
 data class ReservationState(
-    val secondsRemaining: Int
+    val secondsRemaining: Int,
+    val levelId: String? = null
+)
+
+data class HereModeState(
+    val areaId: String,
+    val levelId: String? = null
 )
 
 private const val RESERVATION_DURATION_SECONDS = 15 * 60
@@ -46,8 +72,9 @@ data class HomeUiState(
     val userBearing: Float = 0f,
     val carScale: Float = 1f,
     val selectedArea: BoundaryAreaUi? = null,
+    val levelSelections: Map<String, String?> = emptyMap(),
     val reservations: Map<String, ReservationState> = emptyMap(),
-    val hereModeAreaId: String? = null,
+    val hereMode: HereModeState? = null,
     val carOverlayConfigs: Map<String, CarOverlayConfig> = emptyMap(),
     val chargerOverlayConfigs: Map<String, ChargerOverlayConfig> = emptyMap()
 )
@@ -75,12 +102,13 @@ class HomeViewModel(
 
     fun onHereClicked(areaId: String) {
         val current = _uiState.value
-        _uiState.value = current.copy(hereModeAreaId = areaId)
+        val levelId = current.reservations[areaId]?.levelId ?: current.levelSelections[areaId]
+        _uiState.value = current.copy(hereMode = HereModeState(areaId = areaId, levelId = levelId))
     }
 
     fun onHereClosed() {
         val current = _uiState.value
-        _uiState.value = current.copy(hereModeAreaId = null)
+        _uiState.value = current.copy(hereMode = null)
     }
 
     fun updateCarOverlayConfig(areaId: String, config: CarOverlayConfig) {
@@ -104,7 +132,16 @@ class HomeViewModel(
                 polygonPoints = area.points,
                 markerPosition = centroid,
                 availableChargers = area.availableChargers,
-                mapImageName = area.mapImageName,
+                defaultMapImageName = area.defaultMapImageName,
+                levels = area.levels.map { level ->
+                    ParkingLevelUi(
+                        id = level.id,
+                        label = level.label,
+                        mapImageName = level.mapImageName,
+                        carOverlayConfig = level.carOverlayConfig,
+                        chargerOverlayConfig = level.chargerOverlayConfig
+                    )
+                },
                 address = area.address
             )
         }
@@ -139,6 +176,13 @@ class HomeViewModel(
         val current = _uiState.value
         _uiState.value = current.copy(
             chargerOverlayConfigs = current.chargerOverlayConfigs + (areaId to config)
+        )
+    }
+
+    fun onLevelSelected(areaId: String, levelId: String?) {
+        val current = _uiState.value
+        _uiState.value = current.copy(
+            levelSelections = current.levelSelections + (areaId to levelId)
         )
     }
 
@@ -207,9 +251,16 @@ class HomeViewModel(
     fun onReserveClicked(areaId: String) {
         val current = _uiState.value
         val isCurrentlyReserved = current.reservations.containsKey(areaId)
+        val area = current.areas.firstOrNull { it.id == areaId }
+        val selectedLevelId = current.levelSelections[areaId]
 
         if (isCurrentlyReserved) {
             cancelReservation(areaId)
+            return
+        }
+
+        if (area?.requiresLevelSelection == true && area.level(selectedLevelId) == null) {
+            _toastEvents.value = "Choose a level first"
             return
         }
 
@@ -228,7 +279,7 @@ class HomeViewModel(
                 return@launch
             }
 
-            startReservation(areaId)
+            startReservation(areaId, selectedLevelId)
         }
     }
 
@@ -248,14 +299,20 @@ class HomeViewModel(
         )
     }
 
-    private fun startReservation(areaId: String) {
+    private fun startReservation(areaId: String, levelId: String?) {
         val snapshot = _uiState.value
 
         reservationJobs[areaId]?.cancel()
 
         val totalSeconds = RESERVATION_DURATION_SECONDS
         _uiState.value = snapshot.copy(
-            reservations = snapshot.reservations + (areaId to ReservationState(totalSeconds))
+            reservations = snapshot.reservations + (
+                areaId to ReservationState(
+                    secondsRemaining = totalSeconds,
+                    levelId = levelId
+                )
+            ),
+            levelSelections = snapshot.levelSelections + (areaId to levelId)
         )
 
         reservationJobs[areaId] = viewModelScope.launch {

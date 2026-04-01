@@ -16,13 +16,22 @@ data class ChargerOverlayConfig(
     val rotationDeg: Float = 0f
 )
 
+data class ParkingLevel(
+    val id: String,
+    val label: String,
+    val mapImageName: String,
+    val carOverlayConfig: CarOverlayConfig? = null,
+    val chargerOverlayConfig: ChargerOverlayConfig? = null
+)
+
 data class BoundaryArea(
     val id: String,
     val name: String,
     val points: List<LatLng>,
     val availableChargers: Int,
     val address: String,
-    val mapImageName: String? = null
+    val defaultMapImageName: String? = null,
+    val levels: List<ParkingLevel> = emptyList()
 )
 
 /**
@@ -54,7 +63,7 @@ object Data {
             ),
             availableChargers = 8,
             address = "UMN Lot 37, Minneapolis, MN 55455",
-            mapImageName = "parking1map"
+            defaultMapImageName = "parking1map"
         ),
         BoundaryArea(
             id = "parking_lot_2",
@@ -67,7 +76,7 @@ object Data {
             ),
             availableChargers = 1,
             address = "Lot C, 29th Ave SE, Minneapolis, MN 55414",
-            mapImageName = "parking2map"
+            defaultMapImageName = "parking2map"
         ),
         BoundaryArea(
             id = "parking_lot_3",
@@ -80,7 +89,14 @@ object Data {
             ),
             availableChargers = 1,
             address = "501 SE Washington Ave, Minneapolis, MN 55455",
-            mapImageName = "parking3map"
+            defaultMapImageName = "parking3map",
+            levels = listOf(
+                ParkingLevel(
+                    id = "level_2",
+                    label = "Level 2",
+                    mapImageName = "parking3map_level_2"
+                )
+            )
         )
     )
 

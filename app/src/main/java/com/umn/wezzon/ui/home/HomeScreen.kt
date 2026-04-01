@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -52,11 +53,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -420,19 +424,19 @@ fun HomeScreen(
         ) {
             val s = sheetArea
 
-            val resId = remember(s?.mapImageName) {
-                s?.mapImageName?.let {
-                    context.resources.getIdentifier(it, "drawable", context.packageName)
-                } ?: 0
-            }
-
             var sheetHeightPx by remember { mutableIntStateOf(0) }
             val dragOffset = remember { Animatable(0f) }
 
-            if (s != null && resId != 0) {
+            if (s != null) {
                 val reservationForArea = state.reservations[s.id]
                 val isReservedForThisArea = reservationForArea != null
+                val selectedLevelId = reservationForArea?.levelId ?: state.levelSelections[s.id]
+                val selectedLevel = s.level(selectedLevelId)
+                val selectedMapImageName = s.resolveMapImageName(selectedLevelId)
+                val mapAssets = rememberParkingMapAssets(selectedMapImageName)
                 val reserveButtonText = if (isReservedForThisArea) "Cancel" else "Reserve"
+                val isReserveEnabled =
+                    isReservedForThisArea || !s.requiresLevelSelection || selectedLevel != null
                 val secondsRemaining = reservationForArea?.secondsRemaining ?: 0
                 val timerText = if (isReservedForThisArea) {
                     val minutes = secondsRemaining / 60
@@ -443,39 +447,16 @@ fun HomeScreen(
                 val configuration = LocalConfiguration.current
                 val screenWidthDp = configuration.screenWidthDp.dp
 
-                val rawBitmap: Bitmap? = remember(resId) {
-                    BitmapFactory.decodeResource(context.resources, resId)
+                val expandedMapHeightDp = screenWidthDp * mapAssets.expandedAspectRatio
+
+                var isMapExpanded by remember(s.id, selectedMapImageName) {
+                    mutableStateOf(false)
                 }
-
-                val collapsedBitmap: Bitmap? = remember(resId) {
-                    rawBitmap?.let { src ->
-                        if (src.height > src.width) {
-                            val matrix = Matrix().apply { postRotate(90f) }
-                            Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
-                        } else src
-                    }
-                }
-
-                val expandedBitmap: Bitmap? = remember(resId) {
-                    rawBitmap?.let { src ->
-                        if (src.width > src.height) {
-                            val matrix = Matrix().apply { postRotate(90f) }
-                            Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
-                        } else src
-                    }
-                }
-
-                val aspectRatio: Float = expandedBitmap?.let {
-                    if (it.width == 0) 1f else it.height.toFloat() / it.width.toFloat()
-                } ?: 1f
-
-                val expandedMapHeightDp = screenWidthDp * aspectRatio
-
-                var isMapExpanded by remember(s.id) { mutableStateOf(false) }
 
                 val collapsedMapHeight = 180.dp
                 val mapHeight = if (isMapExpanded) expandedMapHeightDp else collapsedMapHeight
-                val mapBitmapToShow: Bitmap? = if (isMapExpanded) expandedBitmap else collapsedBitmap
+                val mapBitmapToShow: Bitmap? =
+                    if (isMapExpanded) mapAssets.expandedBitmap else mapAssets.collapsedBitmap
 
                 Surface(
                     modifier = Modifier
@@ -551,26 +532,68 @@ fun HomeScreen(
                         )
                         Spacer(modifier = Modifier.height(12.dp))
 
-                        if (mapBitmapToShow != null) {
-                            Image(
-                                bitmap = mapBitmapToShow.asImageBitmap(),
-                                contentDescription = "Parking map for ${s.name}",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(mapHeight)
-                                    .clickable { isMapExpanded = !isMapExpanded }
+                        if (s.requiresLevelSelection) {
+                            ParkingLevelSelector(
+                                levels = s.levels,
+                                selectedLevelLabel = selectedLevel?.label,
+                                enabled = !isReservedForThisArea,
+                                onLevelSelected = { levelId ->
+                                    isMapExpanded = false
+                                    viewModel.onLevelSelected(s.id, levelId)
+                                },
+                                modifier = Modifier.fillMaxWidth()
                             )
-                        } else {
-                            Image(
-                                painter = painterResource(id = resId),
-                                contentDescription = "Parking map for ${s.name}",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(mapHeight)
-                                    .clickable { isMapExpanded = !isMapExpanded }
-                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                        }
+
+                        when {
+                            selectedMapImageName == null -> {
+                                ParkingMapPlaceholder(
+                                    message = "Select a level to preview its map.",
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(collapsedMapHeight)
+                                )
+                            }
+
+                            mapBitmapToShow != null -> {
+                                Image(
+                                    bitmap = mapBitmapToShow.asImageBitmap(),
+                                    contentDescription = buildParkingMapDescription(
+                                        areaName = s.name,
+                                        levelLabel = selectedLevel?.label
+                                    ),
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(mapHeight)
+                                        .clickable { isMapExpanded = !isMapExpanded }
+                                )
+                            }
+
+                            mapAssets.resId != 0 -> {
+                                Image(
+                                    painter = painterResource(id = mapAssets.resId),
+                                    contentDescription = buildParkingMapDescription(
+                                        areaName = s.name,
+                                        levelLabel = selectedLevel?.label
+                                    ),
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(mapHeight)
+                                        .clickable { isMapExpanded = !isMapExpanded }
+                                )
+                            }
+
+                            else -> {
+                                ParkingMapPlaceholder(
+                                    message = "Map image not found for ${s.name}.",
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(collapsedMapHeight)
+                                )
+                            }
                         }
 
                         if (isReservedForThisArea) {
@@ -593,6 +616,7 @@ fun HomeScreen(
                                     .weight(1f)
                                     .heightIn(min = 34.dp),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                enabled = isReserveEnabled,
                                 onClick = {
                                     // ✅ 1) Must be logged in
                                     if (!isLoggedIn) {
@@ -653,32 +677,35 @@ fun HomeScreen(
                 }
             }
         }
-        val hereId = state.hereModeAreaId
-        if (hereId != null) {
-            val area = state.areas.firstOrNull { it.id == hereId }
+        val hereMode = state.hereMode
+        if (hereMode != null) {
+            val area = state.areas.firstOrNull { it.id == hereMode.areaId }
             if (area != null) {
-                val carCfg = state.carOverlayConfigs[hereId]
-                    ?: Data.carOverlayDefaults[hereId]
+                val selectedLevel = area.level(hereMode.levelId)
+                val carCfg = selectedLevel?.carOverlayConfig
+                    ?: state.carOverlayConfigs[hereMode.areaId]
+                    ?: Data.carOverlayDefaults[hereMode.areaId]
                     ?: CarOverlayConfig()
 
-                val chargerCfg = state.chargerOverlayConfigs[hereId]
-                    ?: Data.chargerOverlayDefaults[hereId]
+                val chargerCfg = selectedLevel?.chargerOverlayConfig
+                    ?: state.chargerOverlayConfigs[hereMode.areaId]
+                    ?: Data.chargerOverlayDefaults[hereMode.areaId]
                     ?: ChargerOverlayConfig()
 
                 ParkingHereModeOverlay(
-                    areaId = hereId,
+                    areaId = hereMode.areaId,
                     areaName = area.name,
-                    mapImageName = area.mapImageName,
+                    mapImageName = area.resolveMapImageName(hereMode.levelId),
                     carConfig = carCfg,
                     chargerConfig = chargerCfg,
                     onChargerConfigChange = { newCfg ->
-                        viewModel.updateChargerOverlayConfig(hereId, newCfg)
+                        viewModel.updateChargerOverlayConfig(hereMode.areaId, newCfg)
                     },
                     onClose = {
                         viewModel.onHereClosed()
 
                         // ✅ reset reservation so timer stops + user can reserve again
-                        viewModel.clearReservationAfterHere(hereId, keepSelection = true)
+                        viewModel.clearReservationAfterHere(hereMode.areaId, keepSelection = true)
 
                         sheetVisible = true
                     }
@@ -770,6 +797,237 @@ private fun bitmapDescriptorFromVector(
     drawable.setBounds(0, 0, canvas.width, canvas.height)
     drawable.draw(canvas)
     return BitmapDescriptorFactory.fromBitmap(bitmap)
+}
+
+private data class ParkingMapAssets(
+    val resId: Int,
+    val collapsedBitmap: Bitmap?,
+    val expandedBitmap: Bitmap?,
+    val expandedAspectRatio: Float
+)
+
+@Composable
+private fun rememberParkingMapAssets(mapImageName: String?): ParkingMapAssets {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+
+    val resId = remember(mapImageName, context.packageName) {
+        mapImageName?.let {
+            context.resources.getIdentifier(it, "drawable", context.packageName)
+        } ?: 0
+    }
+
+    val targetWidthPx = with(density) { configuration.screenWidthDp.dp.roundToPx() }.coerceAtLeast(1)
+    val targetHeightPx = with(density) { configuration.screenHeightDp.dp.roundToPx() }.coerceAtLeast(1)
+
+    val rawBitmap: Bitmap? = remember(resId, targetWidthPx, targetHeightPx) {
+        decodeParkingMapBitmap(
+            resources = context.resources,
+            resId = resId,
+            targetWidthPx = targetWidthPx,
+            targetHeightPx = targetHeightPx
+        )
+    }
+
+    val collapsedBitmap: Bitmap? = remember(resId, rawBitmap) {
+        rawBitmap?.let { src ->
+            if (src.height > src.width) {
+                val matrix = Matrix().apply { postRotate(90f) }
+                Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+            } else {
+                src
+            }
+        }
+    }
+
+    val expandedBitmap: Bitmap? = remember(resId, rawBitmap) {
+        rawBitmap?.let { src ->
+            if (src.width > src.height) {
+                val matrix = Matrix().apply { postRotate(90f) }
+                Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+            } else {
+                src
+            }
+        }
+    }
+
+    val expandedAspectRatio = remember(expandedBitmap) {
+        expandedBitmap?.let { bitmap ->
+            if (bitmap.width == 0) 1f else bitmap.height.toFloat() / bitmap.width.toFloat()
+        } ?: 1f
+    }
+
+    return ParkingMapAssets(
+        resId = resId,
+        collapsedBitmap = collapsedBitmap,
+        expandedBitmap = expandedBitmap,
+        expandedAspectRatio = expandedAspectRatio
+    )
+}
+
+private fun decodeParkingMapBitmap(
+    resources: Resources,
+    resId: Int,
+    targetWidthPx: Int,
+    targetHeightPx: Int
+): Bitmap? {
+    if (resId == 0) return null
+
+    val bounds = BitmapFactory.Options().apply {
+        inJustDecodeBounds = true
+        inScaled = false
+    }
+    BitmapFactory.decodeResource(resources, resId, bounds)
+
+    val options = BitmapFactory.Options().apply {
+        inScaled = false
+        inPreferredConfig = Bitmap.Config.RGB_565
+        inSampleSize = calculateInSampleSize(
+            rawWidth = bounds.outWidth,
+            rawHeight = bounds.outHeight,
+            targetWidthPx = targetWidthPx,
+            targetHeightPx = targetHeightPx
+        )
+    }
+
+    return BitmapFactory.decodeResource(resources, resId, options)
+}
+
+private fun calculateInSampleSize(
+    rawWidth: Int,
+    rawHeight: Int,
+    targetWidthPx: Int,
+    targetHeightPx: Int
+): Int {
+    if (rawWidth <= 0 || rawHeight <= 0) return 1
+
+    var inSampleSize = 1
+    val maxTargetDimension = max(targetWidthPx, targetHeightPx).coerceAtLeast(1) * 2
+
+    while (
+        rawWidth / inSampleSize > maxTargetDimension ||
+        rawHeight / inSampleSize > maxTargetDimension
+    ) {
+        inSampleSize *= 2
+    }
+
+    return inSampleSize.coerceAtLeast(1)
+}
+
+private fun buildParkingMapDescription(areaName: String, levelLabel: String?): String =
+    if (levelLabel.isNullOrBlank()) {
+        "Parking map for $areaName"
+    } else {
+        "Parking map for $areaName, $levelLabel"
+    }
+
+@Composable
+private fun ParkingMapPlaceholder(
+    message: String,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun ParkingLevelSelector(
+    levels: List<ParkingLevelUi>,
+    selectedLevelLabel: String?,
+    enabled: Boolean,
+    onLevelSelected: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember(levels, enabled) { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        CompactDropdownField(
+            value = selectedLevelLabel,
+            placeholder = "Select level",
+            enabled = enabled,
+            onClick = { expanded = true },
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        DropdownMenu(
+            expanded = expanded && enabled,
+            onDismissRequest = { expanded = false }
+        ) {
+            levels.forEach { level ->
+                DropdownMenuItem(
+                    text = { Text(level.label) },
+                    onClick = {
+                        expanded = false
+                        onLevelSelected(level.id)
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactDropdownField(
+    value: String?,
+    placeholder: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val displayText = value?.takeUnless { it.isBlank() } ?: placeholder
+    val displayColor = if (value.isNullOrBlank()) {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+
+    Row(
+        modifier = modifier
+            .height(40.dp)
+            .clip(RoundedCornerShape(4.dp))
+            .border(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outline,
+                shape = RoundedCornerShape(4.dp)
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = displayText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            color = displayColor,
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontSize = 14.sp,
+                lineHeight = 14.sp
+            ),
+            modifier = Modifier.weight(1f)
+        )
+
+        Icon(
+            imageVector = Icons.Filled.ArrowDropDown,
+            contentDescription = "Choose level",
+            tint = if (enabled) {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            } else {
+                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+            }
+        )
+    }
 }
 
 @Composable
@@ -873,27 +1131,10 @@ private fun ParkingHereModeOverlay(
     onChargerConfigChange: (ChargerOverlayConfig) -> Unit,
     onClose: () -> Unit
 ) {
-    val context = LocalContext.current
     val localDensity = LocalDensity.current
-
-    val resId = remember(mapImageName) {
-        mapImageName?.let {
-            context.resources.getIdentifier(it, "drawable", context.packageName)
-        } ?: 0
-    }
-
-    val rawBitmap: Bitmap? = remember(resId) {
-        if (resId == 0) null else BitmapFactory.decodeResource(context.resources, resId)
-    }
-
-    val expandedBitmap: Bitmap? = remember(resId) {
-        rawBitmap?.let { src ->
-            if (src.width > src.height) {
-                val m = Matrix().apply { postRotate(90f) }
-                Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
-            } else src
-        }
-    }
+    val mapAssets = rememberParkingMapAssets(mapImageName)
+    val resId = mapAssets.resId
+    val expandedBitmap = mapAssets.expandedBitmap
 
     val aspect = remember(expandedBitmap) {
         val b = expandedBitmap
@@ -1804,9 +2045,5 @@ private suspend fun animateProgressAlongPolylineCorners(
 
     anim.snapTo(target)
 }
-
-
-
-
 
 
