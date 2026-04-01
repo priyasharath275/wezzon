@@ -1,0 +1,7 @@
+<resources>
+    <!-- Base app theme for a Compose-only app. Uses AppCompat DayNight with no action bar. -->
+    <style name="Theme.WezzOn" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <!-- Optional: status bar handled by edge-to-edge / Compose -->
+        <item name="android:statusBarColor">@android:color/transparent</item>
+    </style>
+</resources>
