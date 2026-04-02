@@ -128,6 +128,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.Path as ComposePath
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -1136,6 +1137,43 @@ private data class ParkingSpotSelection(
     val points: List<Offset>
 )
 
+private data class WorldPathPoint(
+    val x: Double,
+    val y: Double
+)
+
+private data class RecordedRobotPath(
+    val imagePoints: List<Offset>,
+    val progressFractions: List<Float>,
+    val totalPathDistanceUnits: Float
+)
+
+private data class PredictedPathPreview(
+    val points: List<Offset>,
+    val progressFractions: List<Float>
+)
+
+private data class AffineCalibrationPoint(
+    val imagePoint: Offset,
+    val worldPoint: WorldPathPoint
+)
+
+private data class AffineTransform2D(
+    val ax: Double,
+    val ay: Double,
+    val a0: Double,
+    val bx: Double,
+    val by: Double,
+    val b0: Double
+) {
+    fun map(point: WorldPathPoint): Offset {
+        val imageX = (ax * point.x) + (ay * point.y) + a0
+        val imageY = (bx * point.x) + (by * point.y) + b0
+
+        return Offset(imageX.toFloat(), imageY.toFloat())
+    }
+}
+
 private data class CarOverlayPlacement(
     val centerPx: Offset,
     val sizePx: Float,
@@ -1143,19 +1181,73 @@ private data class CarOverlayPlacement(
     val mirrored: Boolean
 )
 
+// Adjust the custom spot-5 robot speed here.
+private const val PARKING_LOT_3_LEVEL_2_SPOT_5_ROBOT_SPEED_PX_PER_SEC = 35f
+
+private const val DEFAULT_ROBOT_SPEED_PX_PER_SEC = 120f
+private const val DEFAULT_ROBOT_CORNER_PAUSE_MS = 220L
+
+private val parkingLot3Level2Spot5PathCalibration = listOf(
+    AffineCalibrationPoint(
+        imagePoint = Offset(1167f, 3777f),
+        worldPoint = WorldPathPoint(
+            x = -0.1280926913022995,
+            y = 1.6055289506912231
+        )
+    ),
+    AffineCalibrationPoint(
+        imagePoint = Offset(1142f, 3553f),
+        worldPoint = WorldPathPoint(
+            x = 7.2804131507873535,
+            y = -4.687964916229248
+        )
+    ),
+    AffineCalibrationPoint(
+        imagePoint = Offset(1114f, 3290f),
+        worldPoint = WorldPathPoint(
+            x = 9.864372253417969,
+            y = -3.615992307662964
+        )
+    )
+)
+
+private val parkingLot3Level2Spot5PathTransform = buildAffineTransform2D(
+    calibrationPoints = parkingLot3Level2Spot5PathCalibration
+)
+
 @Composable
-private fun rememberParkingLot3Level2Spots(enabled: Boolean): List<ParkingSpotSelection> {
+private fun rememberParkingSpotSelections(
+    enabled: Boolean,
+    rawResId: Int?
+): List<ParkingSpotSelection> {
+    val context = LocalContext.current
+
+    return remember(enabled, rawResId, context) {
+        if (!enabled || rawResId == null) {
+            emptyList()
+        } else {
+            runCatching {
+                context.resources.openRawResource(rawResId)
+                    .bufferedReader()
+                    .use(::parseParkingSpotSelections)
+            }.getOrDefault(emptyList())
+        }
+    }
+}
+
+@Composable
+private fun rememberParkingLot3Level2Spot5Path(enabled: Boolean): RecordedRobotPath? {
     val context = LocalContext.current
 
     return remember(enabled, context) {
         if (!enabled) {
-            emptyList()
+            null
         } else {
             runCatching {
-                context.resources.openRawResource(R.raw.parking3map_level_2_spots)
+                context.resources.openRawResource(R.raw.parking3map_level_2_spot5_path)
                     .bufferedReader()
-                    .use(::parseParkingSpotSelections)
-            }.getOrDefault(emptyList())
+                    .use(::parseParkingLot3Level2Spot5Path)
+            }.getOrNull()
         }
     }
 }
@@ -1204,6 +1296,171 @@ private fun parseParkingSpotSelections(reader: java.io.Reader): List<ParkingSpot
     return spots
 }
 
+private fun parseParkingLot3Level2Spot5Path(reader: java.io.Reader): RecordedRobotPath? {
+    val rawPoints = parsePixelRobotPathPoints(reader.readText())
+    if (rawPoints.size < 2) return null
+
+    val cleanedPoints = simplifyPolyline(rawPoints)
+    if (cleanedPoints.size < 2) return null
+
+    return RecordedRobotPath(
+        imagePoints = cleanedPoints,
+        progressFractions = polylineCornerFractions(cleanedPoints),
+        totalPathDistanceUnits = polylineTotalLength(cleanedPoints)
+    )
+}
+
+private fun parsePixelRobotPathPoints(text: String): List<Offset> {
+    val pointRegex = Regex(
+        """Point\s+\d+\s*:\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)(?:\s*,\s*(-?\d+(?:\.\d+)?))?\s*\)"""
+    )
+
+    val directPoints = pointRegex.findAll(text)
+        .map { match ->
+            Offset(
+                x = match.groupValues[1].toFloat(),
+                y = match.groupValues[2].toFloat()
+            )
+        }
+        .toList()
+
+    if (directPoints.isNotEmpty()) return directPoints
+
+    return parseWorldPathPoints(text.reader())
+        .map { point ->
+            Offset(
+                x = point.x.toFloat(),
+                y = point.y.toFloat()
+            )
+        }
+}
+
+private fun parseWorldPathPoints(reader: java.io.Reader): List<WorldPathPoint> {
+    val points = mutableListOf<WorldPathPoint>()
+
+    var insidePositionBlock = false
+    var xValue: Double? = null
+    var yValue: Double? = null
+
+    reader.forEachLine { rawLine ->
+        val line = rawLine.trim()
+
+        when {
+            line == "position:" -> {
+                insidePositionBlock = true
+                xValue = null
+                yValue = null
+            }
+
+            insidePositionBlock && line.startsWith("x:") -> {
+                xValue = line.removePrefix("x:").trim().toDoubleOrNull()
+            }
+
+            insidePositionBlock && line.startsWith("y:") -> {
+                yValue = line.removePrefix("y:").trim().toDoubleOrNull()
+            }
+
+            insidePositionBlock && line.startsWith("z:") -> {
+                val x = xValue
+                val y = yValue
+                if (x != null && y != null) {
+                    points += WorldPathPoint(x = x, y = y)
+                }
+
+                insidePositionBlock = false
+                xValue = null
+                yValue = null
+            }
+        }
+    }
+
+    return points
+}
+
+private fun buildAffineTransform2D(
+    calibrationPoints: List<AffineCalibrationPoint>
+): AffineTransform2D? {
+    if (calibrationPoints.size != 3) return null
+
+    val matrix = Array(3) { index ->
+        val point = calibrationPoints[index].worldPoint
+        doubleArrayOf(point.x, point.y, 1.0)
+    }
+
+    val xSolution = solveLinear3x3(
+        matrix = matrix,
+        rhs = calibrationPoints.map { it.imagePoint.x.toDouble() }.toDoubleArray()
+    ) ?: return null
+
+    val ySolution = solveLinear3x3(
+        matrix = matrix,
+        rhs = calibrationPoints.map { it.imagePoint.y.toDouble() }.toDoubleArray()
+    ) ?: return null
+
+    return AffineTransform2D(
+        ax = xSolution[0],
+        ay = xSolution[1],
+        a0 = xSolution[2],
+        bx = ySolution[0],
+        by = ySolution[1],
+        b0 = ySolution[2]
+    )
+}
+
+private fun solveLinear3x3(
+    matrix: Array<DoubleArray>,
+    rhs: DoubleArray
+): DoubleArray? {
+    if (matrix.size != 3 || rhs.size != 3 || matrix.any { it.size != 3 }) return null
+
+    val augmented = Array(3) { row ->
+        doubleArrayOf(
+            matrix[row][0],
+            matrix[row][1],
+            matrix[row][2],
+            rhs[row]
+        )
+    }
+
+    for (pivotIndex in 0 until 3) {
+        val pivotRow = (pivotIndex until 3).maxByOrNull { row ->
+            kotlin.math.abs(augmented[row][pivotIndex])
+        } ?: return null
+
+        if (kotlin.math.abs(augmented[pivotRow][pivotIndex]) < 1e-9) {
+            return null
+        }
+
+        if (pivotRow != pivotIndex) {
+            val temp = augmented[pivotIndex]
+            augmented[pivotIndex] = augmented[pivotRow]
+            augmented[pivotRow] = temp
+        }
+
+        val pivot = augmented[pivotIndex][pivotIndex]
+        for (column in pivotIndex until 4) {
+            augmented[pivotIndex][column] /= pivot
+        }
+
+        for (row in 0 until 3) {
+            if (row == pivotIndex) continue
+
+            val factor = augmented[row][pivotIndex]
+            if (kotlin.math.abs(factor) < 1e-9) continue
+
+            for (column in pivotIndex until 4) {
+                augmented[row][column] -= factor * augmented[pivotIndex][column]
+            }
+        }
+    }
+
+    return doubleArrayOf(
+        augmented[0][3],
+        augmented[1][3],
+        augmented[2][3]
+    )
+}
+
 private fun ParkingSpotSelection.scaleToBox(
     imageWidthPx: Float,
     imageHeightPx: Float,
@@ -1223,7 +1480,45 @@ private fun ParkingSpotSelection.scaleToBox(
     )
 }
 
-private fun buildSpotCarPlacement(spot: ParkingSpotSelection): CarOverlayPlacement {
+private fun Offset.scaleToBox(
+    imageWidthPx: Float,
+    imageHeightPx: Float,
+    boxWidthPx: Float,
+    boxHeightPx: Float
+): Offset {
+    val widthScale = boxWidthPx / imageWidthPx.coerceAtLeast(1f)
+    val heightScale = boxHeightPx / imageHeightPx.coerceAtLeast(1f)
+
+    return Offset(
+        x = x * widthScale,
+        y = y * heightScale
+    )
+}
+
+private fun simplifiedPolylineIndices(points: List<Offset>): List<Int> {
+    if (points.size <= 2) return points.indices.toList()
+
+    val dedupedIndices = mutableListOf<Int>()
+    points.forEachIndexed { index, point ->
+        val previousIndex = dedupedIndices.lastOrNull()
+        val previous = previousIndex?.let(points::get)
+        if (previous == null || distance(previous, point) > 0.5f) {
+            dedupedIndices += index
+        }
+    }
+
+    return dedupedIndices
+}
+
+private fun simplifyPolyline(points: List<Offset>): List<Offset> {
+    return simplifiedPolylineIndices(points).map(points::get)
+}
+
+private fun buildSpotCarPlacement(
+    spot: ParkingSpotSelection,
+    rotationOffsetDeg: Float = 0f,
+    sizeMultiplier: Float = 1f
+): CarOverlayPlacement {
     val centroid = Offset(
         x = spot.points.sumOf { it.x.toDouble() }.toFloat() / spot.points.size.coerceAtLeast(1),
         y = spot.points.sumOf { it.y.toDouble() }.toFloat() / spot.points.size.coerceAtLeast(1)
@@ -1252,7 +1547,7 @@ private fun buildSpotCarPlacement(spot: ParkingSpotSelection): CarOverlayPlaceme
 
     val majorAxis = max((forwardEdge + backwardEdge) / 2f, (leftEdge + rightEdge) / 2f)
     val minorAxis = min((forwardEdge + backwardEdge) / 2f, (leftEdge + rightEdge) / 2f)
-    val sizePx = min(majorAxis * 0.52f, minorAxis * 1.05f).coerceAtLeast(44f)
+    val sizePx = (min(majorAxis * 0.52f, minorAxis * 1.05f) * sizeMultiplier).coerceAtLeast(44f)
 
     val rotationDeg = if (spot.points.size >= 2) {
         Math.toDegrees(
@@ -1260,9 +1555,9 @@ private fun buildSpotCarPlacement(spot: ParkingSpotSelection): CarOverlayPlaceme
                 (spot.points[1].y - spot.points[0].y).toDouble(),
                 (spot.points[1].x - spot.points[0].x).toDouble()
             )
-        ).toFloat()
+        ).toFloat() + rotationOffsetDeg
     } else {
-        0f
+        rotationOffsetDeg
     }
 
     return CarOverlayPlacement(
@@ -1409,6 +1704,46 @@ private fun SpotConfirmationCard(
 }
 
 @Composable
+private fun CableConnectionCard(
+    onConfirmConnection: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(16.dp),
+        tonalElevation = 10.dp,
+        shadowElevation = 12.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            Text(
+                text = "Connect the charger cable to your car.",
+                style = MaterialTheme.typography.titleSmall
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "When the cable is connected, confirm below to begin charging.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                Button(onClick = onConfirmConnection) {
+                    Text("Cable connected")
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ParkingHereModeOverlay(
     areaId: String,
     areaName: String,
@@ -1429,14 +1764,27 @@ private fun ParkingHereModeOverlay(
         if (b == null || b.height == 0) 1f else b.width.toFloat() / b.height.toFloat()
     }
 
-    val isSpotSelectionMode = remember(areaId, levelId) {
+    val spotSelectionRawResId = remember(areaId, levelId) {
+        when {
+            areaId == "parking_lot_3" && levelId == "level_2" -> R.raw.parking3map_level_2_spots
+            areaId == "parking_lot_4" && levelId == "curbside" -> R.raw.parking4map_level_curbside_spots
+            else -> null
+        }
+    }
+    val isParkingLot3Level2SpotSelectionMode = remember(areaId, levelId) {
         areaId == "parking_lot_3" && levelId == "level_2"
     }
-    val parkingSpots = rememberParkingLot3Level2Spots(enabled = isSpotSelectionMode)
-    val requiresSpotSelection = isSpotSelectionMode && parkingSpots.isNotEmpty()
+    val parkingSpots = rememberParkingSpotSelections(
+        enabled = spotSelectionRawResId != null,
+        rawResId = spotSelectionRawResId
+    )
+    val parkingLot3Level2Spot5Path = rememberParkingLot3Level2Spot5Path(
+        enabled = isParkingLot3Level2SpotSelectionMode
+    )
+    val requiresSpotSelection = spotSelectionRawResId != null && parkingSpots.isNotEmpty()
 
     val enableAnimation = remember(areaId) {
-        areaId == "parking_lot_2" || areaId == "parking_lot_3"
+        areaId == "parking_lot_2" || areaId == "parking_lot_3" || areaId == "parking_lot_4"
     }
 
     // ✅ snapshot initial charger config so it doesn't change mid-animation
@@ -1454,34 +1802,52 @@ private fun ParkingHereModeOverlay(
     var timelineJob by remember(areaId) { mutableStateOf<Job?>(null) }
     var chargingJob by remember(areaId) { mutableStateOf<Job?>(null) }
     var returnJob by remember(areaId) { mutableStateOf<Job?>(null) }
-    var spotConfirmationJob by remember(areaId, levelId) { mutableStateOf<Job?>(null) }
 
     var selectedSpotId by remember(areaId, levelId) { mutableStateOf<Int?>(null) }
     var confirmedSpotId by remember(areaId, levelId) { mutableStateOf<Int?>(null) }
     var showSpotConfirmation by remember(areaId, levelId) { mutableStateOf(false) }
+    var cableConnectionConfirmRequests by remember(areaId) { mutableIntStateOf(0) }
+    var spotConfirmationDelayMs by remember(areaId, levelId) {
+        mutableStateOf(SPOT_CONFIRMATION_DELAY_MS)
+    }
     var workflowStarted by remember(areaId, levelId, requiresSpotSelection) {
         mutableStateOf(!requiresSpotSelection)
     }
 
     var returnReason by remember(areaId) { mutableStateOf<ReturnReason?>(null) }
 
-    fun scheduleSpotConfirmation(spotId: Int, delayMs: Long) {
-        spotConfirmationJob?.cancel()
+    LaunchedEffect(
+        requiresSpotSelection,
+        workflowStarted,
+        selectedSpotId,
+        confirmedSpotId,
+        spotConfirmationDelayMs
+    ) {
+        if (!requiresSpotSelection || workflowStarted) {
+            showSpotConfirmation = false
+            return@LaunchedEffect
+        }
 
-        if (!requiresSpotSelection || workflowStarted) return
+        val spotId = selectedSpotId ?: run {
+            showSpotConfirmation = false
+            return@LaunchedEffect
+        }
 
-        spotConfirmationJob = scope.launch {
-            delay(delayMs)
+        if (confirmedSpotId == spotId) {
+            showSpotConfirmation = false
+            return@LaunchedEffect
+        }
 
-            if (!workflowStarted && selectedSpotId == spotId && confirmedSpotId != spotId) {
-                showSpotConfirmation = true
-            }
+        showSpotConfirmation = false
+        delay(spotConfirmationDelayMs)
+
+        if (!workflowStarted && selectedSpotId == spotId && confirmedSpotId != spotId) {
+            showSpotConfirmation = true
         }
     }
 
     DisposableEffect(areaId, levelId) {
         onDispose {
-            spotConfirmationJob?.cancel()
             timelineJob?.cancel()
             chargingJob?.cancel()
             returnJob?.cancel()
@@ -1558,11 +1924,17 @@ private fun ParkingHereModeOverlay(
 
     // Timing
     val PATH_DELAY_MS = 5_000L
-    val MOVE_DELAY_AFTER_PATH_MS = 3_000L
+    val MOVE_DELAY_AFTER_PATH_MS = 2_000L
 
     // If your charger drawable points "right" by default, keep 0.
     // If it points "up", try +90 or -90.
     val CHARGER_ICON_HEADING_OFFSET_DEG = 0f
+    val approvalSpotLabel = parkingSpots
+        .firstOrNull { it.id == (confirmedSpotId ?: selectedSpotId) }
+        ?.label
+    val showCableConnectionPrompt = enableAnimation &&
+        workflowStarted &&
+        hereStep == HereStep.AwaitingCable
 
     Box(
         modifier = Modifier
@@ -1613,6 +1985,21 @@ private fun ParkingHereModeOverlay(
 
                 val activeSpotId = confirmedSpotId ?: selectedSpotId
                 val activeSpot = displaySpots.firstOrNull { it.id == activeSpotId }
+                val displaySpot5Path = remember(parkingLot3Level2Spot5Path, expandedBitmap, boxWPx, boxHPx) {
+                    val imageWidthPx = expandedBitmap.width.toFloat().coerceAtLeast(1f)
+                    val imageHeightPx = expandedBitmap.height.toFloat().coerceAtLeast(1f)
+
+                    parkingLot3Level2Spot5Path?.imagePoints
+                        ?.map { point ->
+                            point.scaleToBox(
+                                imageWidthPx = imageWidthPx,
+                                imageHeightPx = imageHeightPx,
+                                boxWidthPx = boxWPx,
+                                boxHeightPx = boxHPx
+                            )
+                        }
+                        .orEmpty()
+                }
 
                 // --- Sizes (dp + px) ---
                 val baseCarSize = 48.dp
@@ -1632,8 +2019,14 @@ private fun ParkingHereModeOverlay(
                     rotationDeg = carConfig.rotationDeg,
                     mirrored = false
                 )
-                val selectedCarPlacement = remember(activeSpot) {
-                    activeSpot?.let(::buildSpotCarPlacement)
+                val selectedCarPlacement = remember(activeSpot, areaId) {
+                    activeSpot?.let { spot ->
+                        buildSpotCarPlacement(
+                            spot = spot,
+                            rotationOffsetDeg = if (areaId == "parking_lot_4") 90f else 0f,
+                            sizeMultiplier = if (areaId == "parking_lot_4") 1.5f else 1f
+                        )
+                    }
                 }
                 val effectiveCarPlacement = if (requiresSpotSelection) {
                     selectedCarPlacement
@@ -1648,6 +2041,7 @@ private fun ParkingHereModeOverlay(
                 val carRotationDeg = effectiveCarPlacement?.rotationDeg ?: carConfig.rotationDeg
                 val mirrorCarIcon = effectiveCarPlacement?.mirrored == true
                 val showCarIcon = !requiresSpotSelection || activeSpot != null
+                val showChargerIcon = !requiresSpotSelection || workflowStarted
 
                 val chargerOriginPx = Offset(
                     x = boxWPx * startChargerCfg.xRatio,
@@ -1665,39 +2059,110 @@ private fun ParkingHereModeOverlay(
                     )
                 }
 
-                // ✅ Build the required path: RIGHT -> DOWN -> LEFT
-                val pathPoints = remember(chargerOriginPx, chargerEndCenterPx, boxWPx) {
-                    buildRightDownLeftPath(
-                        start = chargerOriginPx,
-                        end = chargerEndCenterPx,
-                        boxW = boxWPx
-                    )
+                val useCustomSpot5Path = remember(
+                    isParkingLot3Level2SpotSelectionMode,
+                    workflowStarted,
+                    activeSpotId,
+                    displaySpot5Path
+                ) {
+                    isParkingLot3Level2SpotSelectionMode &&
+                        workflowStarted &&
+                        activeSpotId == 5 &&
+                        displaySpot5Path.size >= 2
                 }
 
-                val totalLen = remember(pathPoints) { polylineTotalLength(pathPoints) }
+                // ✅ Use the custom recorded path only for Parking Lot 3 / Level 2 / spot 5.
+                val pathPoints = remember(
+                    useCustomSpot5Path,
+                    displaySpot5Path,
+                    chargerOriginPx,
+                    chargerEndCenterPx,
+                    boxWPx
+                ) {
+                    if (useCustomSpot5Path) {
+                        displaySpot5Path
+                    } else {
+                        buildRightDownLeftPath(
+                            start = chargerOriginPx,
+                            end = chargerEndCenterPx,
+                            boxW = boxWPx
+                        )
+                    }
+                }
 
-                val cornerTs = remember(pathPoints) { polylineCornerFractions(pathPoints) }
+                val pathPixelLength = remember(pathPoints) { polylineTotalLength(pathPoints) }
+                val previewPath = remember(pathPoints, useCustomSpot5Path) {
+                    buildPredictedPreviewPath(
+                        points = pathPoints,
+                        desiredPointCount = if (useCustomSpot5Path) 7 else pathPoints.size
+                    )
+                }
+                val forwardProgressFractions = remember(
+                    useCustomSpot5Path,
+                    parkingLot3Level2Spot5Path,
+                    pathPoints
+                ) {
+                    if (useCustomSpot5Path) {
+                        parkingLot3Level2Spot5Path?.progressFractions
+                            ?.takeIf { it.size == pathPoints.size }
+                            ?: polylineCornerFractions(pathPoints)
+                    } else {
+                        polylineCornerFractions(pathPoints)
+                    }
+                }
+                val travelDistanceUnits = remember(
+                    useCustomSpot5Path,
+                    parkingLot3Level2Spot5Path,
+                    pathPixelLength
+                ) {
+                    if (useCustomSpot5Path) {
+                        parkingLot3Level2Spot5Path?.totalPathDistanceUnits
+                            ?.coerceAtLeast(0.0001f)
+                            ?: pathPixelLength
+                    } else {
+                        pathPixelLength
+                    }
+                }
+                val travelSpeedUnitsPerSec = if (useCustomSpot5Path) {
+                    PARKING_LOT_3_LEVEL_2_SPOT_5_ROBOT_SPEED_PX_PER_SEC
+                } else {
+                    DEFAULT_ROBOT_SPEED_PX_PER_SEC
+                }
+                val cornerPauseMs = if (useCustomSpot5Path) 0L else DEFAULT_ROBOT_CORNER_PAUSE_MS
+                val shouldUseAnimatedChargerHeading =
+                    enableAnimation && workflowStarted &&
+                        (
+                            hereStep == HereStep.Moving ||
+                                hereStep == HereStep.AwaitingCable ||
+                                hereStep == HereStep.Charging ||
+                                hereStep == HereStep.Returning
+                            )
 
-// movement “feel”
-                val SPEED_PX_PER_SEC = 120f
-                val CORNER_PAUSE_MS = 220L
-
-                // --- Move along polyline (not straight) ---
+                // --- Move along polyline using normalized progress fractions ---
                 val t = moveProgress.value.coerceIn(0f, 1f)
-                val distAlong = t * totalLen
 
                 val isReturningNow = hereStep == HereStep.Returning
 
                 val forwardPoints = pathPoints
                 val reversePoints = remember(pathPoints) { pathPoints.asReversed() }
-
-// For returning, measure distance from the END backwards
-                val distAlongReverse = (totalLen - distAlong).coerceIn(0f, totalLen)
-
+                val reverseProgressFractions = remember(forwardProgressFractions) {
+                    forwardProgressFractions
+                        .map { 1f - it }
+                        .reversed()
+                }
                 val activePoints = if (!isReturningNow) forwardPoints else reversePoints
-                val activeDist = if (!isReturningNow) distAlong else distAlongReverse
+                val activeProgressFractions = if (!isReturningNow) {
+                    forwardProgressFractions
+                } else {
+                    reverseProgressFractions
+                }
+                val activeProgress = if (!isReturningNow) t else 1f - t
 
-                val sample = samplePolyline(activePoints, activeDist)
+                val sample = samplePolylineByFraction(
+                    points = activePoints,
+                    progressFractions = activeProgressFractions,
+                    progress = activeProgress
+                )
                 val chargerCenterPx = sample.point
 
                 val headingDeg =
@@ -1717,7 +2182,7 @@ private fun ParkingHereModeOverlay(
                     returnReason = reason
                     hereStep = HereStep.Returning
                     showChargingPanel = false
-                    showPath = true
+                    showPath = false
 
                     timelineJob?.cancel()
                     chargingJob?.cancel()
@@ -1736,11 +2201,11 @@ private fun ParkingHereModeOverlay(
 
                         animateProgressAlongPolylineCorners(
                             anim = moveProgress,
-                            cornerTs = cornerTs,
-                            totalLenPx = totalLen,
+                            cornerTs = forwardProgressFractions,
+                            totalDistanceUnits = travelDistanceUnits,
                             targetT = 0f,
-                            speedPxPerSec = SPEED_PX_PER_SEC,
-                            cornerPauseMs = CORNER_PAUSE_MS
+                            speedUnitsPerSec = travelSpeedUnitsPerSec,
+                            cornerPauseMs = cornerPauseMs
                         )
 
                         // ✅ IMPORTANT: hide path once charger is home
@@ -1749,6 +2214,57 @@ private fun ParkingHereModeOverlay(
                         hereStep = if (reason == ReturnReason.UserCancelled) HereStep.Cancelled else HereStep.Completed
                         delay(700)
                         onClose()
+                    }
+                }
+
+                fun startChargingSession() {
+                    if (hereStep != HereStep.AwaitingCable || chargingJob?.isActive == true) return
+
+                    hereStep = HereStep.Charging
+                    showChargingPanel = true
+
+                    chargingJob?.cancel()
+                    chargingJob = scope.launch {
+                        val tickMs = 200L
+
+                        while (isActive && hereStep == HereStep.Charging && chargePct < targetPct) {
+                            delay(tickMs)
+
+                            // current power (kW) based on SOC taper curve
+                            val kw = chargingPowerKw(chargePct)
+                            currentChargingKw = kw
+
+                            // simulated dt (hours)
+                            val dtHours = (tickMs / 1000.0) * simulationTimeScale / 3600.0
+
+                            // ✅ accumulate energy instead of recomputing from int % each tick
+                            val targetEnergy = batteryKwh * (targetPct / 100.0)
+                            energyKwh = (energyKwh + kw.toDouble() * dtHours).coerceAtMost(targetEnergy)
+
+                            // derive % from accumulated energy
+                            val newPct = ((energyKwh / batteryKwh) * 100.0)
+                                .toInt()
+                                .coerceIn(startPct, targetPct)
+
+                            if (newPct != chargePct) {
+                                chargePct = newPct
+                                totalPriceUsd = calcPriceUsd(chargePct)
+                            }
+
+                            // update remaining time (changes when chargePct changes)
+                            remainingToFullSec = estimateRemainingToFullSeconds(chargePct)
+                        }
+
+                        // Finished charging → return
+                        if (isActive && hereStep == HereStep.Charging && chargePct >= targetPct) {
+                            startReturnWithCorners(ReturnReason.Finished)
+                        }
+                    }
+                }
+
+                LaunchedEffect(cableConnectionConfirmRequests, hereStep) {
+                    if (cableConnectionConfirmRequests > 0 && hereStep == HereStep.AwaitingCable) {
+                        startChargingSession()
                     }
                 }
 
@@ -1778,16 +2294,13 @@ private fun ParkingHereModeOverlay(
                     energyKwh = batteryKwh * (startPct / 100.0)   // ✅ reset accumulated energy
                     remainingToFullSec = estimateRemainingToFullSeconds(chargePct)
                     currentChargingKw = 0f
+                    showChargingPanel = false
 
                     moveProgress.snapTo(0f)
                     hereStep = HereStep.FindingCharger
 
                     // Main timeline
                     timelineJob = scope.launch {
-                        val PATH_DELAY_MS = 5_000L
-                        val MOVE_DELAY_AFTER_PATH_MS = 3_000L
-                        val CABLE_CONNECT_DELAY_MS = 5_000L
-
                         delay(PATH_DELAY_MS)
                         showPath = true
                         hereStep = HereStep.RouteReady
@@ -1798,64 +2311,17 @@ private fun ParkingHereModeOverlay(
                         // forward move duration
                         animateProgressAlongPolylineCorners(
                             anim = moveProgress,
-                            cornerTs = cornerTs,
-                            totalLenPx = totalLen,
+                            cornerTs = forwardProgressFractions,
+                            totalDistanceUnits = travelDistanceUnits,
                             targetT = 1f,
-                            speedPxPerSec = SPEED_PX_PER_SEC,
-                            cornerPauseMs = CORNER_PAUSE_MS
+                            speedUnitsPerSec = travelSpeedUnitsPerSec,
+                            cornerPauseMs = cornerPauseMs
                         )
 
                         // Arrived → ask for cable
+                        showPath = false
                         hereStep = HereStep.AwaitingCable
-
-                        // Assume user connects cable after 5 seconds
-                        delay(CABLE_CONNECT_DELAY_MS)
-
-                        // If cancelled during wait, stop
-                        if (hereStep == HereStep.Returning) return@launch
-
-                        // Start charging
-                        hereStep = HereStep.Charging
-                        showChargingPanel = true
-
-                        chargingJob = scope.launch {
-                            val tickMs = 200L
-
-                            while (isActive && hereStep == HereStep.Charging && chargePct < targetPct) {
-                                delay(tickMs)
-
-                                // current power (kW) based on SOC taper curve
-                                val kw = chargingPowerKw(chargePct)
-                                currentChargingKw = kw
-
-                                // simulated dt (hours)
-                                val dtHours = (tickMs / 1000.0) * simulationTimeScale / 3600.0
-
-                                // ✅ accumulate energy instead of recomputing from int % each tick
-                                val targetEnergy = batteryKwh * (targetPct / 100.0)
-                                energyKwh = (energyKwh + kw.toDouble() * dtHours).coerceAtMost(targetEnergy)
-
-                                // derive % from accumulated energy
-                                val newPct = ((energyKwh / batteryKwh) * 100.0)
-                                    .toInt()
-                                    .coerceIn(startPct, targetPct)
-
-                                if (newPct != chargePct) {
-                                    chargePct = newPct
-                                    totalPriceUsd = calcPriceUsd(chargePct)
-                                }
-
-                                // update remaining time (changes when chargePct changes)
-                                remainingToFullSec = estimateRemainingToFullSeconds(chargePct)
-                            }
-
-                            // Finished charging → return
-                            if (isActive && hereStep == HereStep.Charging && chargePct >= targetPct) {
-                                startReturnWithCorners(ReturnReason.Finished)
-                            }
-                        }
-
-
+                        showChargingPanel = false
                     }
 
                     // expose cancel handler to UI (below)
@@ -1886,10 +2352,7 @@ private fun ParkingHereModeOverlay(
                                     selectedSpotId = tappedSpot.id
                                     confirmedSpotId = null
                                     showSpotConfirmation = false
-                                    scheduleSpotConfirmation(
-                                        spotId = tappedSpot.id,
-                                        delayMs = SPOT_CONFIRMATION_DELAY_MS
-                                    )
+                                    spotConfirmationDelayMs = SPOT_CONFIRMATION_DELAY_MS
                                 }
                             }
                     ) {
@@ -1962,16 +2425,32 @@ private fun ParkingHereModeOverlay(
                 }
 
 
-                // ✅ Path overlay: draw ONLY the remaining path from CURRENT charger position
-                if (enableAnimation && workflowStarted && showPath) {
+                // ✅ Show the predicted dotted preview before and during forward movement.
+                if (
+                    enableAnimation &&
+                    workflowStarted &&
+                    showPath &&
+                    (hereStep == HereStep.RouteReady || hereStep == HereStep.Moving)
+                ) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
-                        val remaining = remainingPolylinePoints(activePoints, activeDist)
+                        val previewProgress = if (hereStep == HereStep.Moving) {
+                            moveProgress.value.coerceIn(0f, 1f)
+                        } else {
+                            0f
+                        }
+                        val remainingPreview = remainingPolylinePointsByFraction(
+                            points = previewPath.points,
+                            progressFractions = previewPath.progressFractions,
+                            progress = previewProgress
+                        )
 
-                        drawPolylineWithArrows(
-                            points = remaining,
+                        drawDottedPolylineWithArrows(
+                            points = remainingPreview,
                             strokeWidth = 6f,
                             color = Color(0xFFFFD54F),
-                            arrowSpacingPx = 90f,
+                            dashOnPx = 24f,
+                            dashOffPx = 18f,
+                            arrowSpacingPx = 110f,
                             arrowHeadLenPx = 18f,
                             arrowHeadAngleDeg = 28f,
                             arrowStrokeWidth = 5f
@@ -1996,55 +2475,66 @@ private fun ParkingHereModeOverlay(
                 }
 
                 // Charger icon (moves + rotates)
-                Image(
-                    painter = painterResource(id = R.drawable.charger),
-                    contentDescription = "Charger icon",
-                    modifier = Modifier
-                        .offset(x = chargerX, y = chargerY)
-                        .size(chargerSize)
-                        .graphicsLayer(
-                            rotationZ = if (enableAnimation && workflowStarted && showPath) {
-                                headingDeg
-                            } else {
-                                startChargerCfg.rotationDeg
-                            }
-                        )
-                )
-
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = requiresSpotSelection &&
-                        !workflowStarted &&
-                        showSpotConfirmation &&
-                        activeSpot != null,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 16.dp, vertical = 20.dp)
-                ) {
-                    activeSpot?.let { spot ->
-                        SpotConfirmationCard(
-                            spotLabel = spot.label,
-                            onConfirm = {
-                                confirmedSpotId = spot.id
-                                showSpotConfirmation = false
-                                spotConfirmationJob?.cancel()
-                                workflowStarted = true
-                            },
-                            onPickAnother = {
-                                showSpotConfirmation = false
-                                selectedSpotId?.let { chosenSpotId ->
-                                    scheduleSpotConfirmation(
-                                        spotId = chosenSpotId,
-                                        delayMs = SPOT_CONFIRMATION_REMINDER_DELAY_MS
-                                    )
+                if (showChargerIcon) {
+                    Image(
+                        painter = painterResource(id = R.drawable.charger),
+                        contentDescription = "Charger icon",
+                        modifier = Modifier
+                            .offset(x = chargerX, y = chargerY)
+                            .size(chargerSize)
+                            .graphicsLayer(
+                                rotationZ = if (shouldUseAnimatedChargerHeading) {
+                                    headingDeg
+                                } else {
+                                    startChargerCfg.rotationDeg
                                 }
-                            }
-                        )
-                    }
+                            )
+                    )
                 }
+
             }
 
             Spacer(Modifier.height(12.dp))
         }
+
+        androidx.compose.animation.AnimatedVisibility(
+            visible = requiresSpotSelection &&
+                !workflowStarted &&
+                showSpotConfirmation &&
+                approvalSpotLabel != null,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp, vertical = 20.dp)
+        ) {
+            approvalSpotLabel?.let { spotLabel ->
+                SpotConfirmationCard(
+                    spotLabel = spotLabel,
+                    onConfirm = {
+                        confirmedSpotId = selectedSpotId
+                        showSpotConfirmation = false
+                        workflowStarted = true
+                    },
+                    onPickAnother = {
+                        showSpotConfirmation = false
+                        spotConfirmationDelayMs = SPOT_CONFIRMATION_REMINDER_DELAY_MS
+                    }
+                )
+            }
+        }
+
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showCableConnectionPrompt,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp, vertical = 20.dp)
+        ) {
+            CableConnectionCard(
+                onConfirmConnection = {
+                    cableConnectionConfirmRequests += 1
+                }
+            )
+        }
+
     }
 }
 
@@ -2057,6 +2547,40 @@ private fun distance(a: Offset, b: Offset): Float {
     val dx = b.x - a.x
     val dy = b.y - a.y
     return sqrt(dx * dx + dy * dy)
+}
+
+private fun distance(a: WorldPathPoint, b: WorldPathPoint): Float {
+    val dx = (b.x - a.x).toFloat()
+    val dy = (b.y - a.y).toFloat()
+    return sqrt(dx * dx + dy * dy)
+}
+
+private fun worldPathTotalLength(points: List<WorldPathPoint>): Float {
+    if (points.size < 2) return 0f
+
+    var sum = 0f
+    for (index in 0 until points.size - 1) {
+        sum += distance(points[index], points[index + 1])
+    }
+    return sum
+}
+
+private fun worldPathCornerFractions(points: List<WorldPathPoint>): List<Float> {
+    if (points.size < 2) return listOf(0f, 1f)
+
+    val total = worldPathTotalLength(points).coerceAtLeast(0.0001f)
+    var acc = 0f
+
+    val out = ArrayList<Float>(points.size)
+    out.add(0f)
+
+    for (index in 0 until points.size - 1) {
+        acc += distance(points[index], points[index + 1])
+        out.add((acc / total).coerceIn(0f, 1f))
+    }
+
+    out[out.lastIndex] = 1f
+    return out.distinct()
 }
 
 /**
@@ -2122,31 +2646,128 @@ private fun polylineTotalLength(points: List<Offset>): Float {
 
 private data class PolySample(val point: Offset, val segmentIndex: Int)
 
-/**
- * Returns point at "dist" along the polyline, and which segment it's on.
- */
 private fun samplePolyline(points: List<Offset>, dist: Float): PolySample {
     if (points.size < 2) return PolySample(points.firstOrNull() ?: Offset.Zero, 0)
 
-    var d = dist.coerceAtLeast(0f)
-    for (i in 0 until points.size - 1) {
-        val a = points[i]
-        val b = points[i + 1]
-        val segLen = distance(a, b)
-        if (segLen <= 0.0001f) continue
+    var remainingDistance = dist.coerceAtLeast(0f)
+    for (index in 0 until points.size - 1) {
+        val start = points[index]
+        val end = points[index + 1]
+        val segmentLength = distance(start, end)
+        if (segmentLength <= 0.0001f) continue
 
-        if (d <= segLen) {
-            val t = (d / segLen).coerceIn(0f, 1f)
+        if (remainingDistance <= segmentLength) {
+            val localT = (remainingDistance / segmentLength).coerceIn(0f, 1f)
             return PolySample(
                 point = Offset(
-                    x = lerp(a.x, b.x, t),
-                    y = lerp(a.y, b.y, t)
+                    x = lerp(start.x, end.x, localT),
+                    y = lerp(start.y, end.y, localT)
                 ),
-                segmentIndex = i
+                segmentIndex = index
             )
         }
-        d -= segLen
+
+        remainingDistance -= segmentLength
     }
+
+    return PolySample(points.last(), points.size - 2)
+}
+
+private fun buildPredictedPreviewPath(
+    points: List<Offset>,
+    desiredPointCount: Int
+): PredictedPathPreview {
+    if (points.size <= 2) {
+        return PredictedPathPreview(
+            points = points,
+            progressFractions = polylineCornerFractions(points)
+        )
+    }
+
+    val clampedPointCount = desiredPointCount.coerceIn(2, points.size)
+    if (clampedPointCount >= points.size) {
+        return PredictedPathPreview(
+            points = points,
+            progressFractions = polylineCornerFractions(points)
+        )
+    }
+
+    val totalLength = polylineTotalLength(points)
+    if (totalLength <= 0.0001f) {
+        val fallbackPoints = listOf(points.first(), points.last()).distinct()
+        return PredictedPathPreview(
+            points = fallbackPoints,
+            progressFractions = polylineCornerFractions(fallbackPoints)
+        )
+    }
+
+    val previewPoints = mutableListOf<Offset>()
+    val previewFractions = mutableListOf<Float>()
+    for (index in 0 until clampedPointCount) {
+        val fraction = index / (clampedPointCount - 1).toFloat()
+        val distanceAlong = totalLength * fraction
+        val point = samplePolyline(points, distanceAlong).point
+        val previous = previewPoints.lastOrNull()
+        if (previous == null || distance(previous, point) > 1f) {
+            previewPoints += point
+            previewFractions += fraction
+        }
+    }
+
+    if (previewPoints.lastOrNull() != points.last()) {
+        previewPoints += points.last()
+        previewFractions += 1f
+    }
+
+    if (previewFractions.firstOrNull() != 0f) {
+        previewPoints.add(0, points.first())
+        previewFractions.add(0, 0f)
+    }
+
+    return PredictedPathPreview(
+        points = previewPoints,
+        progressFractions = previewFractions
+    )
+}
+
+/**
+ * Returns the sampled point at a normalized progress fraction along the polyline,
+ * using the supplied progress fractions to control segment timing.
+ */
+private fun samplePolylineByFraction(
+    points: List<Offset>,
+    progressFractions: List<Float>,
+    progress: Float
+): PolySample {
+    if (points.size < 2) return PolySample(points.firstOrNull() ?: Offset.Zero, 0)
+    if (progressFractions.size != points.size) return PolySample(points.last(), points.size - 2)
+
+    val clampedProgress = progress.coerceIn(0f, 1f)
+    if (clampedProgress <= progressFractions.first()) {
+        return PolySample(points.first(), 0)
+    }
+    if (clampedProgress >= progressFractions.last()) {
+        return PolySample(points.last(), points.size - 2)
+    }
+
+    for (index in 0 until points.size - 1) {
+        val startFraction = progressFractions[index]
+        val endFraction = progressFractions[index + 1]
+        if (clampedProgress > endFraction) continue
+
+        val segmentSpan = (endFraction - startFraction).coerceAtLeast(0.0001f)
+        val localT = ((clampedProgress - startFraction) / segmentSpan).coerceIn(0f, 1f)
+        val a = points[index]
+        val b = points[index + 1]
+
+        return PolySample(
+            point = Offset(
+                x = lerp(a.x, b.x, localT),
+                y = lerp(a.y, b.y, localT)
+            ),
+            segmentIndex = index
+        )
+        }
 
     return PolySample(points.last(), points.size - 2)
 }
@@ -2155,9 +2776,13 @@ private fun samplePolyline(points: List<Offset>, dist: Float): PolySample {
  * ✅ Builds the remaining polyline from current position to the end.
  * This makes the line NOT include the already-traversed part.
  */
-private fun remainingPolylinePoints(points: List<Offset>, distAlong: Float): List<Offset> {
+private fun remainingPolylinePointsByFraction(
+    points: List<Offset>,
+    progressFractions: List<Float>,
+    progress: Float
+): List<Offset> {
     if (points.size < 2) return points
-    val sample = samplePolyline(points, distAlong)
+    val sample = samplePolylineByFraction(points, progressFractions, progress)
     val idx = sample.segmentIndex
 
     val out = ArrayList<Offset>()
@@ -2193,65 +2818,113 @@ private fun DrawScope.drawPolylineWithArrows(
             strokeWidth = strokeWidth,
             cap = StrokeCap.Round
         )
-
-        drawArrowsAlongLine(
-            start = a,
-            end = b,
-            spacingPx = arrowSpacingPx,
-            headLenPx = arrowHeadLenPx,
-            headAngleDeg = arrowHeadAngleDeg,
-            strokeWidth = arrowStrokeWidth,
-            color = color
-        )
     }
+
+    drawArrowsAlongPolyline(
+        points = points,
+        spacingPx = arrowSpacingPx,
+        headLenPx = arrowHeadLenPx,
+        headAngleDeg = arrowHeadAngleDeg,
+        strokeWidth = arrowStrokeWidth,
+        color = color
+    )
 }
 
 /**
- * Your existing arrow helper (keep it if you already have it).
+ * Draw arrow heads spaced across the full polyline, which works better for dense paths.
  */
-private fun DrawScope.drawArrowsAlongLine(
-    start: Offset,
-    end: Offset,
+private fun DrawScope.drawDottedPolylineWithArrows(
+    points: List<Offset>,
+    strokeWidth: Float,
+    color: Color,
+    dashOnPx: Float,
+    dashOffPx: Float,
+    arrowSpacingPx: Float,
+    arrowHeadLenPx: Float,
+    arrowHeadAngleDeg: Float,
+    arrowStrokeWidth: Float
+) {
+    if (points.size < 2) return
+
+    val dottedPath = ComposePath().apply {
+        moveTo(points.first().x, points.first().y)
+        for (index in 1 until points.size) {
+            lineTo(points[index].x, points[index].y)
+        }
+    }
+
+    drawPath(
+        path = dottedPath,
+        color = color,
+        style = Stroke(
+            width = strokeWidth,
+            cap = StrokeCap.Round,
+            pathEffect = PathEffect.dashPathEffect(
+                intervals = floatArrayOf(dashOnPx, dashOffPx)
+            )
+        )
+    )
+
+    drawArrowsAlongPolyline(
+        points = points,
+        spacingPx = arrowSpacingPx,
+        headLenPx = arrowHeadLenPx,
+        headAngleDeg = arrowHeadAngleDeg,
+        strokeWidth = arrowStrokeWidth,
+        color = color
+    )
+}
+
+/**
+ * Draw arrow heads spaced across the full polyline, which works better for dense paths.
+ */
+private fun DrawScope.drawArrowsAlongPolyline(
+    points: List<Offset>,
     spacingPx: Float,
     headLenPx: Float,
     headAngleDeg: Float,
     strokeWidth: Float,
     color: Color
 ) {
-    val vx = end.x - start.x
-    val vy = end.y - start.y
-    val len = sqrt(vx * vx + vy * vy)
-    if (len < spacingPx * 1.2f) return
+    if (points.size < 2) return
 
-    val ux = vx / len
-    val uy = vy / len
+    val totalLength = polylineTotalLength(points)
+    if (totalLength < spacingPx * 1.2f) return
 
-    val theta = atan2(uy, ux)
-    val headAngle = (headAngleDeg * PI / 180.0).toFloat()
+    var targetDistance = spacingPx
+    while (targetDistance < totalLength - (spacingPx * 0.6f)) {
+        val sample = samplePolyline(points, targetDistance)
+        val segmentIndex = sample.segmentIndex.coerceIn(0, points.size - 2)
+        val segmentStart = points[segmentIndex]
+        val segmentEnd = points[segmentIndex + 1]
 
-    var d = spacingPx
-    while (d < len - spacingPx * 0.6f) {
-        val tip = Offset(
-            x = start.x + ux * d,
-            y = start.y + uy * d
-        )
+        val vx = segmentEnd.x - segmentStart.x
+        val vy = segmentEnd.y - segmentStart.y
+        val segmentLength = sqrt(vx * vx + vy * vy)
+        if (segmentLength > 0.0001f) {
+            val ux = vx / segmentLength
+            val uy = vy / segmentLength
+            val theta = atan2(uy, ux)
+            val headAngle = (headAngleDeg * PI / 180.0).toFloat()
+            val tip = sample.point
 
-        val a1 = theta + PI.toFloat() - headAngle
-        val a2 = theta + PI.toFloat() + headAngle
+            val a1 = theta + PI.toFloat() - headAngle
+            val a2 = theta + PI.toFloat() + headAngle
 
-        val p1 = Offset(
-            x = tip.x + cos(a1) * headLenPx,
-            y = tip.y + sin(a1) * headLenPx
-        )
-        val p2 = Offset(
-            x = tip.x + cos(a2) * headLenPx,
-            y = tip.y + sin(a2) * headLenPx
-        )
+            val p1 = Offset(
+                x = tip.x + cos(a1) * headLenPx,
+                y = tip.y + sin(a1) * headLenPx
+            )
+            val p2 = Offset(
+                x = tip.x + cos(a2) * headLenPx,
+                y = tip.y + sin(a2) * headLenPx
+            )
 
-        drawLine(color = color, start = tip, end = p1, strokeWidth = strokeWidth, cap = StrokeCap.Round)
-        drawLine(color = color, start = tip, end = p2, strokeWidth = strokeWidth, cap = StrokeCap.Round)
+            drawLine(color = color, start = tip, end = p1, strokeWidth = strokeWidth, cap = StrokeCap.Round)
+            drawLine(color = color, start = tip, end = p2, strokeWidth = strokeWidth, cap = StrokeCap.Round)
+        }
 
-        d += spacingPx
+        targetDistance += spacingPx
     }
 }
 
@@ -2288,7 +2961,7 @@ private fun HereStatusBar(
         HereStep.FindingCharger -> "Finding charger..."
         HereStep.RouteReady -> "Route ready..."
         HereStep.Moving -> "Charger moving..."
-        HereStep.AwaitingCable -> "Arrived. Connect the cable to the car."
+        HereStep.AwaitingCable -> "Arrived. Connect the charger cable to the car, then confirm below."
         HereStep.Charging -> "Charging..."
         HereStep.Returning -> "Returning charger to its original spot..."
         HereStep.Completed -> "Charging finished."
@@ -2407,6 +3080,7 @@ private fun HereStatusBar(
                 )
             }
         }
+
     }
 }
 
@@ -2462,14 +3136,28 @@ private fun polylineCornerFractions(points: List<Offset>): List<Float> {
 private suspend fun animateProgressAlongPolylineCorners(
     anim: Animatable<Float, AnimationVector1D>,
     cornerTs: List<Float>,
-    totalLenPx: Float,
+    totalDistanceUnits: Float,
     targetT: Float,
-    speedPxPerSec: Float,
+    speedUnitsPerSec: Float,
     cornerPauseMs: Long
 ) {
     val eps = 1e-4f
     val start = anim.value.coerceIn(0f, 1f)
     val target = targetT.coerceIn(0f, 1f)
+    val safeSpeedUnitsPerSec = speedUnitsPerSec.coerceAtLeast(0.01f)
+
+    if (cornerPauseMs <= 0L) {
+        val totalSegmentDistance = kotlin.math.abs(target - start) * totalDistanceUnits
+        val durationMs = ((totalSegmentDistance / safeSpeedUnitsPerSec) * 1000f)
+            .roundToInt()
+            .coerceAtLeast(250)
+
+        anim.animateTo(
+            targetValue = target,
+            animationSpec = tween(durationMillis = durationMs, easing = LinearEasing)
+        )
+        return
+    }
 
     val forward = target > start
     val stops = if (forward) {
@@ -2479,10 +3167,10 @@ private suspend fun animateProgressAlongPolylineCorners(
     }
 
     for ((idx, stop) in stops.withIndex()) {
-        val segLenPx = kotlin.math.abs(stop - anim.value) * totalLenPx
-        val durationMs = ((segLenPx / speedPxPerSec) * 1000f)
+        val segDistanceUnits = kotlin.math.abs(stop - anim.value) * totalDistanceUnits
+        val durationMs = ((segDistanceUnits / safeSpeedUnitsPerSec) * 1000f)
             .roundToInt()
-            .coerceIn(250, 20000)
+            .coerceAtLeast(250)
 
         anim.animateTo(
             targetValue = stop,

@@ -97,6 +97,26 @@ object Data {
                     mapImageName = "parking3map_level_2"
                 )
             )
+        ),
+        BoundaryArea(
+            id = "parking_lot_4",
+            name = "Parking Lot 4",
+            points = listOf(
+                LatLng(44.971119443743305, -93.21367132259508),
+                LatLng(44.9707424380401, -93.21396279892541),
+                LatLng(44.97066827348029, -93.21379529732074),
+                LatLng(44.97105360569132, -93.21347396771178),
+            ),
+            availableChargers = 2,
+            address = "Zef Charging Station, 30th Ave SE, Minneapolis, MN 55414",
+            defaultMapImageName = "parking4map",
+            levels = listOf(
+                ParkingLevel(
+                    id = "curbside",
+                    label = "Curbside",
+                    mapImageName = "parking4map"
+                )
+            )
         )
     )
 
@@ -118,6 +138,12 @@ object Data {
             xRatio = 0.0855f,
             yRatio = 0.3815f,
             rotationDeg = 0f
+        ),
+        "parking_lot_4" to CarOverlayConfig(
+            scale = 0.6101f,
+            xRatio = 0.0855f,
+            yRatio = 0.3815f,
+            rotationDeg = 0f
         )
     )
 
@@ -135,6 +161,12 @@ object Data {
             rotationDeg = 0f
         ),
         "parking_lot_3" to ChargerOverlayConfig(
+            scale = 0.5688f,
+            xRatio = 0.0812f,
+            yRatio = 0.1130f,
+            rotationDeg = 0f
+        ),
+        "parking_lot_4" to ChargerOverlayConfig(
             scale = 0.5688f,
             xRatio = 0.0812f,
             yRatio = 0.1130f,
