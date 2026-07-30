@@ -90,4 +90,7 @@ dependencies {
     implementation("com.google.maps.android:maps-compose:6.12.2")
     implementation("com.google.android.gms:play-services-location:21.3.0")
     implementation("androidx.datastore:datastore-preferences:1.1.0")
+
+    // WebSocket client used to stream BSM data to the GopherTester server
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

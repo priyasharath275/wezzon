@@ -96,7 +96,6 @@ import com.umn.wezzon.navigation.Destinations
 import com.umn.wezzon.ui.gallery.GalleryScreen
 import com.umn.wezzon.ui.home.HomeScreen
 import com.umn.wezzon.ui.home.HomeViewModel
-import com.umn.wezzon.ui.home.HomeViewModelFactory
 import com.umn.wezzon.ui.slideshow.SlideshowScreen
 import com.umn.wezzon.ui.theme.WezzOnTheme
 import kotlinx.coroutines.CoroutineScope
@@ -209,16 +208,10 @@ private fun WezzOnScaffold() {
                     modifier = Modifier.fillMaxSize()
                 ) {
                     composable(Destinations.Home.route) {
-                        val homeViewModel: HomeViewModel = viewModel(
-                            factory = HomeViewModelFactory(userRepo, paymentRepo)
-                        )
+                        val homeViewModel: HomeViewModel = viewModel()
 
                         HomeScreen(
-                            viewModel = homeViewModel,
-                            isLoggedIn = userPrefs.isLoggedIn,
-                            hasPaymentMethod = hasAnyCard,
-                            onOpenLoginDrawer = openLeftDrawer,
-                            onNavigateToPayment = navigateToPayment
+                            viewModel = homeViewModel
                         )
                     }
 
