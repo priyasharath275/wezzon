@@ -56,10 +56,11 @@ class BsmReporter(
 ) {
     companion object {
         const val DEFAULT_SOURCE_ID = "wezzon-vehicle-01"
-        const val DEFAULT_TARGET_ID = "gophertester-receiver"
+        const val DEFAULT_TARGET_ID = "46547754"
 
         private const val RATE_HZ = 10
         private const val PERIOD_MS = 1000L / RATE_HZ
+        private const val TAG = "BsmReporter"
     }
 
     // 7-bit rolling message counter, per J2735 (wraps 0..127).
@@ -76,19 +77,41 @@ class BsmReporter(
      * tick for the latest known location/heading — pass a lambda that
      * reads whatever "last known" state your app already tracks (it can
      * return null before the first GPS fix; the message is still sent
-     * with "unavailable" fields, as required).
+     * with "unavailable" fields, as required). [userId] is polled the
+     * same way for the persisted per-device UUID (may be null briefly on
+     * startup, before it's loaded from disk).
      */
-    fun start(scope: CoroutineScope, sample: () -> BsmSample?) {
+    fun start(
+        scope: CoroutineScope,
+        sample: () -> BsmSample?,
+        userId: () -> String? = { null }
+    ) {
         if (job?.isActive == true) return
         job = scope.launch {
+            var tick = 0L
             while (isActive) {
                 client.connect(sourceId) // no-op if already connected/connecting
-                val json = buildBsmJson(sample())
-                client.send(json)
+                val json = buildBsmJson(sample(), userId())
+                val queued = client.send(json)
+
+                // Log once per second (every 10th tick at 10Hz), not every
+                // frame, so you can watch it running without flooding Logcat.
+                // Set to true temporarily to print every single frame.
+                if (tick % RATE_HZ == 0L) {
+                    android.util.Log.d(
+                        TAG,
+                        "tick=$tick queued=$queued msgCnt=$msgCnt -> $json"
+                    )
+                }
+                tick++
+
                 delay(PERIOD_MS)
             }
         }
     }
+
+    /** Frames the server has echoed back for this sender, at the same 10Hz cadence. */
+    val receivedUpdates get() = client.received
 
     fun stop() {
         job?.cancel()
@@ -104,10 +127,11 @@ class BsmReporter(
         return (secondOfMinute * 1000) + millisPart
     }
 
-    private fun buildBsmJson(sample: BsmSample?): String {
+    private fun buildBsmJson(sample: BsmSample?, userId: String?): String {
         val secMark = secMarkNow()
         msgCnt = (msgCnt + 1) % 128
 
+        val userIdText = userId ?: "unavailable"
         val speedMps = sample?.speedMps ?: 0f
         val headingDeg = sample?.headingDeg ?: 0f
         val latText = sample?.lat?.let { String.format(Locale.US, "%.7f", it) } ?: "unavailable"
@@ -127,6 +151,7 @@ class BsmReporter(
         val coreText = "core{" +
             "msgCnt=$msgCnt," +
             "tmpId=$tmpId," +
+            "userId=$userIdText," +
             "secMark=$secMark," +
             "lat=$latText," +
             "lon=$lonText," +
@@ -145,6 +170,7 @@ class BsmReporter(
         val core = JSONObject().apply {
             put("msgCnt", msgCnt)
             put("tmpId", tmpId)
+            put("userId", userIdText)
             put("secMark", secMark)
             put("lat", latText)
             put("lon", lonText)

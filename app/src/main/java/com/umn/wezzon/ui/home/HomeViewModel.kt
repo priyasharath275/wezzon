@@ -8,11 +8,13 @@ import com.umn.wezzon.data.BsmSample
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 /**
- * UI state for the plain map screen: just the camera position/zoom
- * and the device's live GPS location + heading, used to place the
- * car icon on the map.
+ * UI state for the plain map screen: the camera position/zoom, the
+ * device's live GPS location + heading (used to place the car icon),
+ * and the round-trip "received" panel showing what the server echoed
+ * back for the last BSM frame it got from this device.
  */
 data class HomeUiState(
     val latitude: Double = 44.9778,   // initial camera center (Minneapolis)
@@ -21,7 +23,14 @@ data class HomeUiState(
     val userLocation: LatLng? = null,
     val userBearing: Float = 0f,
     val userSpeedMps: Float = 0f,     // raw GPS speed, meters/second
-    val carScale: Float = 1f
+    val carScale: Float = 1f,
+
+    // ---- Round-trip status panel (what the server echoed back) ----
+    val receivedUserId: String? = null,
+    val receivedLat: Double? = null,
+    val receivedLon: Double? = null,
+    val receivedHeadingDeg: Double? = null,
+    val receivedSpeedMps: Double? = null
 )
 
 class HomeViewModel : ViewModel() {
@@ -36,8 +45,36 @@ class HomeViewModel : ViewModel() {
     // of whether a new GPS fix has arrived since the last tick.
     @Volatile private var latestBsmSample: BsmSample? = null
 
+    // Persisted per-device UUID; set once DataStore has loaded it (see
+    // DeviceIdentity.getOrCreate, called from HomeScreen since it needs
+    // a Context this plain ViewModel doesn't have).
+    @Volatile private var deviceUserId: String? = null
+
     init {
-        bsmReporter.start(viewModelScope) { latestBsmSample }
+        bsmReporter.start(
+            scope = viewModelScope,
+            sample = { latestBsmSample },
+            userId = { deviceUserId }
+        )
+
+        // Collect the server's round-trip echo and reflect it into UI state
+        // for the bottom status panel, at whatever cadence frames arrive.
+        viewModelScope.launch {
+            bsmReporter.receivedUpdates.collect { r ->
+                _uiState.value = _uiState.value.copy(
+                    receivedUserId = r.userId,
+                    receivedLat = r.lat,
+                    receivedLon = r.lon,
+                    receivedHeadingDeg = r.headingDeg,
+                    receivedSpeedMps = r.speedMps
+                )
+            }
+        }
+    }
+
+    /** Called once, from HomeScreen, after the persisted device UUID loads. */
+    fun setDeviceUserId(id: String) {
+        deviceUserId = id
     }
 
     /**

@@ -64,6 +64,18 @@ import com.google.maps.android.compose.Marker
 import com.google.maps.android.compose.rememberCameraPositionState
 import com.google.maps.android.compose.rememberUpdatedMarkerState
 import com.umn.wezzon.R
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.sp
+import com.umn.wezzon.data.DeviceIdentity
 import java.util.Locale
 import kotlin.math.max
 import kotlinx.coroutines.launch
@@ -79,6 +91,13 @@ fun HomeScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    // Load (or create) the persisted per-device UUID once, then hand it to
+    // the ViewModel so the 10Hz BSM loop can start including it.
+    LaunchedEffect(Unit) {
+        val id = DeviceIdentity.getOrCreate(context)
+        viewModel.setDeviceUserId(id)
+    }
 
     // --- Ensure Maps SDK is initialized before any BitmapDescriptorFactory calls ---
     val appContext = context.applicationContext
@@ -357,6 +376,82 @@ fun HomeScreen(
                 imageVector = Icons.Filled.MyLocation,
                 contentDescription = "My location"
             )
+        }
+
+        // ---------- BOTTOM STATUS PANEL: what the server echoed back ----------
+        BsmStatusPanel(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .wrapContentHeight()
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            userId = state.receivedUserId,
+            lat = state.receivedLat,
+            lon = state.receivedLon,
+            headingDeg = state.receivedHeadingDeg,
+            speedMps = state.receivedSpeedMps
+        )
+    }
+}
+
+/**
+ * Small always-visible panel: field names on top, live values below,
+ * updated as fast as the server echoes frames back (matches the 10Hz
+ * uplink cadence once round-tripped).
+ */
+@Composable
+private fun BsmStatusPanel(
+    modifier: Modifier = Modifier,
+    userId: String?,
+    lat: Double?,
+    lon: Double?,
+    headingDeg: Double?,
+    speedMps: Double?
+) {
+    val labelStyle = androidx.compose.ui.text.TextStyle(
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        color = Color.White.copy(alpha = 0.7f),
+        textAlign = TextAlign.Center,
+        fontFamily = FontFamily.Monospace
+    )
+    val valueStyle = androidx.compose.ui.text.TextStyle(
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Normal,
+        color = Color.White,
+        textAlign = TextAlign.Center,
+        fontFamily = FontFamily.Monospace
+    )
+
+    val userIdText = userId?.take(8) ?: "--"
+    val latText = lat?.let { String.format(Locale.US, "%.5f", it) } ?: "--"
+    val lonText = lon?.let { String.format(Locale.US, "%.5f", it) } ?: "--"
+    val headingText = headingDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "--"
+    val speedText = speedMps?.let { String.format(Locale.US, "%.2f m/s", it) } ?: "--"
+
+    Box(
+        modifier = modifier
+            .background(
+                color = Color(0xCC1B1B1B),
+                shape = RoundedCornerShape(10.dp)
+            )
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    ) {
+        Column {
+            Row(modifier = Modifier.fillMaxWidth()) {
+                Text("User ID", style = labelStyle, modifier = Modifier.weight(1.2f))
+                Text("Lat", style = labelStyle, modifier = Modifier.weight(1f))
+                Text("Lon", style = labelStyle, modifier = Modifier.weight(1f))
+                Text("Heading", style = labelStyle, modifier = Modifier.weight(1f))
+                Text("Speed", style = labelStyle, modifier = Modifier.weight(1f))
+            }
+            Row(modifier = Modifier.fillMaxWidth().padding(top = 2.dp)) {
+                Text(userIdText, style = valueStyle, modifier = Modifier.weight(1.2f))
+                Text(latText, style = valueStyle, modifier = Modifier.weight(1f))
+                Text(lonText, style = valueStyle, modifier = Modifier.weight(1f))
+                Text(headingText, style = valueStyle, modifier = Modifier.weight(1f))
+                Text(speedText, style = valueStyle, modifier = Modifier.weight(1f))
+            }
         }
     }
 }
