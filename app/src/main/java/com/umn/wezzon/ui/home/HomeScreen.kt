@@ -3,6 +3,7 @@ package com.umn.wezzon.ui.home
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.HandlerThread
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
@@ -29,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -117,6 +119,20 @@ fun HomeScreen(
         LocationServices.getFusedLocationProviderClient(context)
     }
 
+    // Dedicated background thread for location callbacks. Using
+    // Looper.getMainLooper() here previously meant the callback competed
+    // with Compose recomposition work for main-thread time — if the UI
+    // was busy (e.g. recomposing on every incoming downlink message, up
+    // to 10x/sec), the queued location callback could get starved
+    // indefinitely, even though the request itself registered successfully
+    // and other apps (Google Maps) had no trouble getting fixes.
+    val locationHandlerThread = remember {
+        HandlerThread("WezzOnLocationThread").apply { start() }
+    }
+    DisposableEffect(Unit) {
+        onDispose { locationHandlerThread.quitSafely() }
+    }
+
     // --------- CONTINUOUS GPS TRACKING → drives the car marker on the map ----------
     var hasCenteredOnFirstFix by remember { mutableStateOf(false) }
 
@@ -140,7 +156,13 @@ fun HomeScreen(
 
             val callback = object : LocationCallback() {
                 override fun onLocationResult(result: LocationResult) {
-                    val location = result.lastLocation ?: return
+                    val location = result.lastLocation
+                    android.util.Log.d(
+                        "HomeScreen",
+                        "onLocationResult: lastLocation=$location " +
+                            "(lat=${location?.latitude}, lon=${location?.longitude})"
+                    )
+                    if (location == null) return
                     viewModel.updateLocation(
                         lat = location.latitude,
                         lng = location.longitude,
@@ -156,9 +178,9 @@ fun HomeScreen(
                     )
 
                     if (!hasCenteredOnFirstFix) {
-                        hasCenteredOnFirstFix = true
                         val latLng = LatLng(location.latitude, location.longitude)
                         scope.launch {
+                            hasCenteredOnFirstFix = true
                             cameraPositionState.animate(
                                 CameraUpdateFactory.newLatLngZoom(latLng, 16f)
                             )
@@ -170,8 +192,17 @@ fun HomeScreen(
             fusedLocationClient.requestLocationUpdates(
                 locationRequest,
                 callback,
-                Looper.getMainLooper()
-            )
+                locationHandlerThread.looper
+            ).addOnSuccessListener {
+                android.util.Log.d("HomeScreen", "requestLocationUpdates: registered successfully")
+            }.addOnFailureListener { e ->
+                // This is the silent-failure case: permission can be granted
+                // at the app level while system-wide Location/GPS is toggled
+                // off, or Google Play services location settings are
+                // unsatisfied — requestLocationUpdates fails here instead of
+                // ever calling onLocationResult, with no other visible error.
+                android.util.Log.e("HomeScreen", "requestLocationUpdates FAILED: ${e.message}", e)
+            }
 
             onDispose {
                 fusedLocationClient.removeLocationUpdates(callback)
@@ -246,60 +277,93 @@ fun HomeScreen(
                 viewModel.onCameraZoomChanged(zoom)
             }
 
-            val carIcon: BitmapDescriptor = remember(state.carScale) {
-                bitmapDescriptorFromVector(context, R.drawable.car_icon, state.carScale)
+            val dotDiameterDp = 22f
+            val carIcon: BitmapDescriptor = remember {
+                createDotIcon(context, android.graphics.Color.RED, dotDiameterDp)
+            }
+            // Other vehicles get a contrasting color by default, so your
+            // own dot is visually distinct from everyone else's.
+            val otherCarIcon: BitmapDescriptor = remember {
+                createDotIcon(context, android.graphics.Color.parseColor("#1E88E5"), dotDiameterDp)
+            }
+            // South-direction vehicles specifically get a red dot too (same
+            // red as "You"), for easy visual tracking against east/west/
+            // north -- identified by "south" appearing in the sourceId
+            // (e.g. "carla-vehicle-vehicle_south-XXXX"), since that's the
+            // only identifying info WezzOn receives about each vehicle.
+            val southCarIcon: BitmapDescriptor = remember {
+                createDotIcon(context, android.graphics.Color.RED, dotDiameterDp)
             }
 
-            // Car icon's on-screen pixel height at the current scale, used to
-            // place the label just above it (not baked into the same bitmap,
-            // since the car icon rotates with heading and the label shouldn't).
-            val carHeightPx = remember(state.carScale) {
-                val drawable = AppCompatResources.getDrawable(context, R.drawable.car_icon)
-                max(1, ((drawable?.intrinsicHeight ?: 1) * state.carScale).toInt())
-            }
+            // Dot's on-screen pixel height, used to place the label just
+            // above it. A dot has no rotation, so this is a fixed size
+            // (unlike the old car icon, which scaled with zoom).
+            val carHeightPx = with(LocalDensity.current) { dotDiameterDp.dp.toPx() }
             val labelGapPx = with(LocalDensity.current) { 6.dp.toPx() }
 
+            // Own position: a plain red dot, no rotation (nothing to face),
+            // no floating label — the label belongs to other vehicles only.
             state.userLocation?.let { userLatLng ->
                 val carMarkerState = rememberUpdatedMarkerState(userLatLng)
-                val labelMarkerState = rememberUpdatedMarkerState(userLatLng)
 
                 Marker(
                     state = carMarkerState,
                     icon = carIcon,
                     anchor = Offset(0.5f, 0.5f),
-                    rotation = state.userBearing,
                     flat = true,
                     title = "You"
                 )
+            }
 
-                // ---------- LAT/LNG + SPEED/HEADING LABEL, floating above the car ----------
-                val labelLines = remember(userLatLng, state.userSpeedMps, state.userBearing) {
-                    val speedMph = state.userSpeedMps * MPS_TO_MPH
-                    listOf(
-                        String.format(Locale.US, "%.5f, %.5f", userLatLng.latitude, userLatLng.longitude),
-                        String.format(
-                            Locale.US,
-                            "%.1f mph  •  %s (%.0f°)",
-                            speedMph,
-                            bearingToCardinal(state.userBearing),
-                            state.userBearing
+            // ---------- OTHER VEHICLES: every other device currently broadcasting ----------
+            state.otherVehicles.values.forEach { vehicle ->
+                key(vehicle.sourceId) {
+                    val otherLatLng = LatLng(vehicle.lat, vehicle.lon)
+                    val otherCarMarkerState = rememberUpdatedMarkerState(otherLatLng)
+                    val otherLabelMarkerState = rememberUpdatedMarkerState(otherLatLng)
+                    val isSouth = vehicle.sourceId.contains("south", ignoreCase = true)
+
+                    Marker(
+                        state = otherCarMarkerState,
+                        icon = if (isSouth) southCarIcon else otherCarIcon,
+                        anchor = Offset(0.5f, 0.5f),
+                        flat = true,
+                        title = vehicle.userId?.take(8) ?: vehicle.sourceId
+                    )
+
+                    val otherLabelLines = remember(otherLatLng, vehicle.speedMps, vehicle.headingDeg) {
+                        val bearing = vehicle.headingDeg?.toFloat() ?: 0f
+                        // NOTE: vehicle.speedMps is already km/h here, not
+                        // m/s -- both WezzOn's own uplink and the CARLA
+                        // bridge now transmit km/h under that JSON key
+                        // (kept for wire compatibility), so no conversion
+                        // is applied on receipt; multiplying again here
+                        // would silently inflate the displayed value.
+                        val speedKmh = (vehicle.speedMps ?: 0.0).toFloat()
+                        listOf(
+                            formatCardinalLatLon(vehicle.lat, vehicle.lon),
+                            String.format(
+                                Locale.US,
+                                "%.1f km/h  •  %s (%.0f°)",
+                                speedKmh,
+                                bearingToCardinal(bearing),
+                                bearing
+                            )
                         )
+                    }
+                    val otherLabelIcon = remember(otherLabelLines) {
+                        createLatLngLabelIcon(context, otherLabelLines)
+                    }
+                    val otherLabelAnchorV = 1f + (carHeightPx / 2f + labelGapPx) / otherLabelIcon.heightPx
+
+                    Marker(
+                        state = otherLabelMarkerState,
+                        icon = otherLabelIcon.descriptor,
+                        anchor = Offset(0.5f, otherLabelAnchorV),
+                        flat = false,
+                        zIndex = 1f
                     )
                 }
-                val labelIcon = remember(labelLines) {
-                    createLatLngLabelIcon(context, labelLines)
-                }
-                // Anchor math: places the label's bottom edge `labelGapPx` above
-                // the car icon's top edge, regardless of zoom/car scale.
-                val labelAnchorV = 1f + (carHeightPx / 2f + labelGapPx) / labelIcon.heightPx
-
-                Marker(
-                    state = labelMarkerState,
-                    icon = labelIcon.descriptor,
-                    anchor = Offset(0.5f, labelAnchorV),
-                    flat = false, // billboard: stays upright even as the car rotates
-                    zIndex = 1f
-                )
             }
         }
 
@@ -377,82 +441,6 @@ fun HomeScreen(
                 contentDescription = "My location"
             )
         }
-
-        // ---------- BOTTOM STATUS PANEL: what the server echoed back ----------
-        BsmStatusPanel(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .wrapContentHeight()
-                .padding(horizontal = 12.dp, vertical = 12.dp),
-            userId = state.receivedUserId,
-            lat = state.receivedLat,
-            lon = state.receivedLon,
-            headingDeg = state.receivedHeadingDeg,
-            speedMps = state.receivedSpeedMps
-        )
-    }
-}
-
-/**
- * Small always-visible panel: field names on top, live values below,
- * updated as fast as the server echoes frames back (matches the 10Hz
- * uplink cadence once round-tripped).
- */
-@Composable
-private fun BsmStatusPanel(
-    modifier: Modifier = Modifier,
-    userId: String?,
-    lat: Double?,
-    lon: Double?,
-    headingDeg: Double?,
-    speedMps: Double?
-) {
-    val labelStyle = androidx.compose.ui.text.TextStyle(
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Bold,
-        color = Color.White.copy(alpha = 0.7f),
-        textAlign = TextAlign.Center,
-        fontFamily = FontFamily.Monospace
-    )
-    val valueStyle = androidx.compose.ui.text.TextStyle(
-        fontSize = 12.sp,
-        fontWeight = FontWeight.Normal,
-        color = Color.White,
-        textAlign = TextAlign.Center,
-        fontFamily = FontFamily.Monospace
-    )
-
-    val userIdText = userId?.take(8) ?: "--"
-    val latText = lat?.let { String.format(Locale.US, "%.5f", it) } ?: "--"
-    val lonText = lon?.let { String.format(Locale.US, "%.5f", it) } ?: "--"
-    val headingText = headingDeg?.let { String.format(Locale.US, "%.1f°", it) } ?: "--"
-    val speedText = speedMps?.let { String.format(Locale.US, "%.2f m/s", it) } ?: "--"
-
-    Box(
-        modifier = modifier
-            .background(
-                color = Color(0xCC1B1B1B),
-                shape = RoundedCornerShape(10.dp)
-            )
-            .padding(horizontal = 10.dp, vertical = 8.dp)
-    ) {
-        Column {
-            Row(modifier = Modifier.fillMaxWidth()) {
-                Text("User ID", style = labelStyle, modifier = Modifier.weight(1.2f))
-                Text("Lat", style = labelStyle, modifier = Modifier.weight(1f))
-                Text("Lon", style = labelStyle, modifier = Modifier.weight(1f))
-                Text("Heading", style = labelStyle, modifier = Modifier.weight(1f))
-                Text("Speed", style = labelStyle, modifier = Modifier.weight(1f))
-            }
-            Row(modifier = Modifier.fillMaxWidth().padding(top = 2.dp)) {
-                Text(userIdText, style = valueStyle, modifier = Modifier.weight(1.2f))
-                Text(latText, style = valueStyle, modifier = Modifier.weight(1f))
-                Text(lonText, style = valueStyle, modifier = Modifier.weight(1f))
-                Text(headingText, style = valueStyle, modifier = Modifier.weight(1f))
-                Text(speedText, style = valueStyle, modifier = Modifier.weight(1f))
-            }
-        }
     }
 }
 
@@ -465,7 +453,6 @@ private data class TextIcon(
     val heightPx: Int
 )
 
-private const val MPS_TO_MPH = 2.23694f
 
 /** Nearest 8-point compass direction for a heading in degrees (0 = North). */
 private fun bearingToCardinal(bearingDeg: Float): String {
@@ -476,10 +463,61 @@ private fun bearingToCardinal(bearingDeg: Float): String {
 }
 
 /**
+ * Cardinal lat/lon format, e.g. "46.7833°N, 92.1066°W" — matches the
+ * same style the CARLA bridge script uses in its own logs/overlay, so
+ * the same position reads identically wherever it's displayed.
+ */
+private fun formatCardinalLatLon(lat: Double, lon: Double): String {
+    val latDir = if (lat >= 0) "N" else "S"
+    val lonDir = if (lon >= 0) "E" else "W"
+    return String.format(
+        Locale.US,
+        "%.4f°%s, %.4f°%s",
+        kotlin.math.abs(lat), latDir,
+        kotlin.math.abs(lon), lonDir
+    )
+}
+
+/**
  * Draws a small rounded, multi-line label (lat/lng on one line, speed +
  * heading on another) as a bitmap, used as a second marker floating
  * above the car icon.
  */
+/**
+ * A simple filled circle marker with a white outline for contrast against
+ * the map. Used instead of a car-shaped icon so there's no rotation/
+ * facing-direction to get visually wrong — a dot looks identical
+ * regardless of what heading value comes with it.
+ */
+private fun createDotIcon(
+    context: Context,
+    colorArgb: Int,
+    diameterDp: Float = 22f
+): BitmapDescriptor {
+    val density = context.resources.displayMetrics.density
+    val diameterPx = (diameterDp * density).toInt().coerceAtLeast(1)
+    val strokeWidthPx = 2f * density
+
+    val bitmap = createBitmap(diameterPx, diameterPx)
+    val canvas = Canvas(bitmap)
+    val radius = diameterPx / 2f
+
+    val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = colorArgb
+        style = Paint.Style.FILL
+    }
+    val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = strokeWidthPx
+    }
+
+    canvas.drawCircle(radius, radius, radius - strokeWidthPx / 2f, fillPaint)
+    canvas.drawCircle(radius, radius, radius - strokeWidthPx / 2f, strokePaint)
+
+    return BitmapDescriptorFactory.fromBitmap(bitmap)
+}
+
 private fun createLatLngLabelIcon(context: Context, lines: List<String>): TextIcon {
     val density = context.resources.displayMetrics.density
 
@@ -526,25 +564,4 @@ private fun createLatLngLabelIcon(context: Context, lines: List<String>): TextIc
         descriptor = BitmapDescriptorFactory.fromBitmap(bitmap),
         heightPx = height
     )
-}
-
-/**
- * Convert a vector drawable into a BitmapDescriptor for Google Maps.
- */
-private fun bitmapDescriptorFromVector(
-    context: Context,
-    resId: Int,
-    scale: Float = 1f
-): BitmapDescriptor {
-    val drawable = AppCompatResources.getDrawable(context, resId)
-        ?: return BitmapDescriptorFactory.defaultMarker()
-
-    val baseWidth = max(1, (drawable.intrinsicWidth * scale).toInt())
-    val baseHeight = max(1, (drawable.intrinsicHeight * scale).toInt())
-
-    val bitmap = createBitmap(baseWidth, baseHeight)
-    val canvas = Canvas(bitmap)
-    drawable.setBounds(0, 0, canvas.width, canvas.height)
-    drawable.draw(canvas)
-    return BitmapDescriptorFactory.fromBitmap(bitmap)
 }

@@ -11,10 +11,31 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
+ * A live snapshot of another vehicle's position, from the server's
+ * broadcast of its BSM stream. Keyed by sourceId in [HomeUiState.otherVehicles].
+ */
+data class OtherVehicle(
+    val sourceId: String,
+    val userId: String?,
+    val lat: Double,
+    val lon: Double,
+    val headingDeg: Double?,
+    val speedMps: Double?,
+    // Wall-clock time this entry was last updated. Used to detect and
+    // remove vehicles that have stopped sending (e.g. destroyed in CARLA,
+    // or a phone that disconnected) — without this, a vehicle's last
+    // known position would stay on the map forever.
+    val lastUpdatedAtMs: Long
+)
+
+/**
  * UI state for the plain map screen: the camera position/zoom, the
  * device's live GPS location + heading (used to place the car icon),
- * and the round-trip "received" panel showing what the server echoed
- * back for the last BSM frame it got from this device.
+ * and the live uplink/downlink status panel — "sent*" fields reflect the
+ * exact payload just transmitted (updated the instant it's sent, no
+ * network wait), "received*" fields reflect what the server echoed back
+ * for it (updated the instant that arrives). Showing both side by side
+ * makes any gap between uplink and downlink immediately visible.
  */
 data class HomeUiState(
     val latitude: Double = 44.9778,   // initial camera center (Minneapolis)
@@ -25,15 +46,37 @@ data class HomeUiState(
     val userSpeedMps: Float = 0f,     // raw GPS speed, meters/second
     val carScale: Float = 1f,
 
-    // ---- Round-trip status panel (what the server echoed back) ----
+    // ---- Uplink (exactly what was just sent) ----
+    val sentMsgCnt: Long? = null,
+    val sentUserId: String? = null,
+    val sentLat: Double? = null,
+    val sentLon: Double? = null,
+    val sentHeadingDeg: Double? = null,
+    val sentSpeedMps: Double? = null,
+
+    // ---- Downlink (what the server echoed back, for THIS device only) ----
+    val receivedMsgCnt: Long? = null,
     val receivedUserId: String? = null,
     val receivedLat: Double? = null,
     val receivedLon: Double? = null,
     val receivedHeadingDeg: Double? = null,
-    val receivedSpeedMps: Double? = null
+    val receivedSpeedMps: Double? = null,
+
+    // ---- Every OTHER vehicle currently broadcasting, keyed by sourceId ----
+    val otherVehicles: Map<String, OtherVehicle> = emptyMap()
 )
 
 class HomeViewModel : ViewModel() {
+
+    companion object {
+        // How often to check for stale other-vehicle entries.
+        private const val STALE_CHECK_INTERVAL_MS = 1000L
+        // A vehicle with no update in this long is considered gone (real
+        // updates arrive every ~100ms at 10Hz, so this is a generous
+        // multiple of that to absorb normal network jitter without
+        // flickering vehicles on/off during brief hiccups).
+        private const val STALE_VEHICLE_TIMEOUT_MS = 3000L
+    }
 
     private val _uiState = MutableStateFlow(HomeUiState())
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
@@ -54,20 +97,89 @@ class HomeViewModel : ViewModel() {
         bsmReporter.start(
             scope = viewModelScope,
             sample = { latestBsmSample },
-            userId = { deviceUserId }
+            userId = { deviceUserId },
+            liveHeading = { _uiState.value.userBearing }
         )
 
-        // Collect the server's round-trip echo and reflect it into UI state
-        // for the bottom status panel, at whatever cadence frames arrive.
+        // Uplink: reflect the exact payload the instant it's transmitted.
+        viewModelScope.launch {
+            bsmReporter.sentUpdates.collect { s ->
+                _uiState.value = _uiState.value.copy(
+                    sentMsgCnt = s.msgCnt,
+                    sentUserId = s.userId,
+                    sentLat = s.lat,
+                    sentLon = s.lon,
+                    sentHeadingDeg = s.headingDeg,
+                    sentSpeedMps = s.speedMps
+                )
+            }
+        }
+
+        // Downlink: reflect the server's round-trip echo the instant it arrives.
+        // Frames from OUR OWN sourceId are the DN status-panel row (as
+        // before); frames from any OTHER sourceId are a different vehicle's
+        // broadcast position — those update otherVehicles instead, so the
+        // map can render a marker for every vehicle currently connected.
         viewModelScope.launch {
             bsmReporter.receivedUpdates.collect { r ->
-                _uiState.value = _uiState.value.copy(
-                    receivedUserId = r.userId,
-                    receivedLat = r.lat,
-                    receivedLon = r.lon,
-                    receivedHeadingDeg = r.headingDeg,
-                    receivedSpeedMps = r.speedMps
-                )
+                if (r.sourceId == null || r.sourceId == bsmReporter.mySourceId) {
+                    _uiState.value = _uiState.value.copy(
+                        receivedMsgCnt = r.msgCnt,
+                        receivedUserId = r.userId,
+                        receivedLat = r.lat,
+                        receivedLon = r.lon,
+                        receivedHeadingDeg = r.headingDeg,
+                        receivedSpeedMps = r.speedMps
+                    )
+                } else if (r.lat != null && r.lon != null) {
+                    val updated = _uiState.value.otherVehicles.toMutableMap()
+                    updated[r.sourceId] = OtherVehicle(
+                        sourceId = r.sourceId,
+                        userId = r.userId,
+                        lat = r.lat,
+                        lon = r.lon,
+                        headingDeg = r.headingDeg,
+                        speedMps = r.speedMps,
+                        lastUpdatedAtMs = System.currentTimeMillis()
+                    )
+                    _uiState.value = _uiState.value.copy(otherVehicles = updated)
+                }
+            }
+        }
+
+        // Periodic staleness sweep: any other vehicle that hasn't sent an
+        // update in a while (destroyed in CARLA, disconnected phone, etc.)
+        // gets removed from the map — otherwise its last known position
+        // would sit there forever with no further updates ever arriving.
+        viewModelScope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(STALE_CHECK_INTERVAL_MS)
+                val now = System.currentTimeMillis()
+                val current = _uiState.value.otherVehicles
+                val fresh = current.filterValues { now - it.lastUpdatedAtMs <= STALE_VEHICLE_TIMEOUT_MS }
+                if (fresh.size != current.size) {
+                    _uiState.value = _uiState.value.copy(otherVehicles = fresh)
+                }
+            }
+        }
+
+        // Connection status: as soon as the socket isn't actually open
+        // (connecting, failed, or closed), clear the displayed downlink
+        // values back to null/"--". Without this, the panel would keep
+        // showing the last-received values indefinitely even while
+        // genuinely disconnected — those are stale, not live.
+        viewModelScope.launch {
+            bsmReporter.connectionStatus.collect { s ->
+                if (s != "open") {
+                    _uiState.value = _uiState.value.copy(
+                        receivedMsgCnt = null,
+                        receivedUserId = null,
+                        receivedLat = null,
+                        receivedLon = null,
+                        receivedHeadingDeg = null,
+                        receivedSpeedMps = null
+                    )
+                }
             }
         }
     }
@@ -79,10 +191,13 @@ class HomeViewModel : ViewModel() {
 
     /**
      * Called on every GPS fix with the raw location fields the BSM needs.
-     * [gpsHeadingDeg] is the GPS course-over-ground if the fix has one;
-     * when absent, falls back to the live compass bearing already tracked
-     * in [uiState] (never a stale snapshot, since this reads the current
-     * StateFlow value at call time).
+     * [gpsHeadingDeg] is the GPS course-over-ground if the fix has one,
+     * kept as-is (null otherwise) — deliberately NOT falling back to
+     * compass here, since that would bake in a snapshot that then goes
+     * stale for every 10Hz tick until the next GPS fix. Instead, the
+     * live compass fallback is polled fresh on every send-loop tick (see
+     * [BsmReporter.start]'s liveHeading parameter, wired up where this
+     * ViewModel starts it).
      */
     fun reportBsmSample(
         lat: Double,
@@ -96,7 +211,7 @@ class HomeViewModel : ViewModel() {
             lat = lat,
             lon = lon,
             speedMps = speedMps,
-            headingDeg = gpsHeadingDeg ?: _uiState.value.userBearing,
+            headingDeg = gpsHeadingDeg,
             elevM = elevM,
             accuracyM = accuracyM
         )

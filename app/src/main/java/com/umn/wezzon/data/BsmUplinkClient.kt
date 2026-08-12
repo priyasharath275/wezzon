@@ -14,10 +14,14 @@ import okhttp3.WebSocketListener
 import org.json.JSONObject
 
 /**
- * A BSM frame the server has echoed back to us (round-trip confirmation of
- * what it actually received), used to drive the live status panel in the UI.
+ * A BSM frame received over the WebSocket — either our own message
+ * echoed back (round-trip confirmation), or another connected vehicle's
+ * position, broadcast by the server. [sourceId] tells the caller which:
+ * compare it against this device's own sourceId to tell the two apart.
  */
 data class ReceivedBsm(
+    val sourceId: String?,
+    val msgCnt: Long?,
     val userId: String?,
     val lat: Double?,
     val lon: Double?,
@@ -59,6 +63,13 @@ class BsmUplinkClient(
 
     @Volatile private var socket: WebSocket? = null
 
+    // True only between a real onOpen and the next onFailure/onClosed —
+    // lets callers cheaply check "are we actually connected right now"
+    // before doing any work, rather than assuming a connection exists
+    // just because connect() was called.
+    @Volatile var isOpen: Boolean = false
+        private set
+
     private val _status = MutableSharedFlow<String>(
         replay = 1,
         extraBufferCapacity = 8,
@@ -84,21 +95,34 @@ class BsmUplinkClient(
         socket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 Log.d(TAG, "onOpen")
+                isOpen = true
                 _status.tryEmit("open")
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                parseIncoming(text)?.let { _received.tryEmit(it) }
+                val bsm = parseIncoming(text)
+                if (bsm != null) {
+                    // Log every downlink arrival (not throttled, unlike the
+                    // uplink's once-per-second log) — the volume is the same
+                    // (~10/sec) but seeing every timestamp is what makes
+                    // gaps/drops in the echo visible, since this side is
+                    // genuinely network-round-trip-dependent unlike the
+                    // locally-timed uplink.
+                    Log.d(TAG, "onMessage recv msgCnt=${bsm.msgCnt} at ${System.currentTimeMillis()}")
+                }
+                bsm?.let { _received.tryEmit(it) }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 Log.w(TAG, "onFailure: ${t.message}")
+                isOpen = false
                 _status.tryEmit("failure:${t.message ?: "unknown"}")
                 socket = null
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 Log.d(TAG, "onClosed: $code $reason")
+                isOpen = false
                 _status.tryEmit("closed:$code:$reason")
                 socket = null
             }
@@ -120,8 +144,10 @@ class BsmUplinkClient(
     private fun parseIncoming(text: String): ReceivedBsm? {
         return try {
             val root = JSONObject(text)
-            val action = root.optJSONObject("target")?.optString("action")
+            val targetObj = root.optJSONObject("target")
+            val action = targetObj?.optString("action")
             if (action != "bsm_data") return null
+            val frameSourceId = targetObj?.optString("sourceId")
 
             val core = root.optJSONObject("payload")
                 ?.optJSONObject("bsm")
@@ -134,6 +160,8 @@ class BsmUplinkClient(
             }
 
             ReceivedBsm(
+                sourceId = frameSourceId,
+                msgCnt = if (core.has("msgCnt")) core.optLong("msgCnt") else null,
                 userId = if (core.has("userId")) core.optString("userId") else null,
                 lat = optDoubleOrNull("lat"),
                 lon = optDoubleOrNull("lon"),
